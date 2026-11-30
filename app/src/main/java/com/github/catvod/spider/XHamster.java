@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 
 public class XHamster extends Spider {
 
-    private String siteUrl = "https://zh.xhit.live";
+    private String siteUrl = "https://zh.xhamster.world";
     private boolean unlocked = false;
 
     private static final String[] MAIN_CLASSES = {
