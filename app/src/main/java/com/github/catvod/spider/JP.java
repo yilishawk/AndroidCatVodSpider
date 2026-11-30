@@ -21,7 +21,7 @@ import java.util.Map;
  */
 public class JP extends Spider {
 
-    private static final String HOST = "https://m.9zhoukj.com";
+    private static final String HOST = "https://jxshdzs.com";
     private static final String KEY = "cb808529bae6b6be45ecfab29a4889bc";
     private static final String DEVICE_ID = "7dbc13a7-7976-4d7b-89d2-c110d09d7410";
     private static final String UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
