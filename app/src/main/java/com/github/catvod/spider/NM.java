@@ -553,7 +553,6 @@ public class NM extends Spider {
             result.put("url", encodeUrl(realUrl));
             JSONObject header = new JSONObject();
             header.put("User-Agent", getHeaders().get("User-Agent"));
-            header.put("Origin", ORIGIN);
             result.put("header", header);
             return result.toString();
         } catch (Exception ignored) {
