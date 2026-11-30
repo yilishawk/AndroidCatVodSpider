@@ -40,7 +40,6 @@ public class Wsyzy extends Spider {
     //                                如需指定采集线路，detailPath 传 "/from/xxx"，会拼在详情接口路径后面）
     // SearchMode.APIJSON_DETAIL  → ?wd=xxx&ac=detail  （搜索详情合一接口，一次请求直接返回匹配详情，baseUrl填完整接口地址）
     private static final ExtraSource[] SOURCES = {
-            new ExtraSource("备西瓜", "https://caiji.xgzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备吉吉", "http://caiji.jjzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备电影天堂", "https://caiji.dyttzyapi.com", SearchMode.SUGGEST, "/from/dyttm3u8"),
             new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php",                    SearchMode.PROVIDE_VOD),
