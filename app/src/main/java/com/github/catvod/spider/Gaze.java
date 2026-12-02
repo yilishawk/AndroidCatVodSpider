@@ -29,9 +29,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v20
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v21-probe
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
+ * 【v21-probe：CAP 点击诊断（2026-12-02）】
+ *   v20 已中和 guard、cap-widget 正常渲染，但 CAP 仍卡在「正在验证 0%/验证失败」，
+ *   且站点叠了 CF jsd challenge（iframe）。本版只加诊断，不改点击/播放逻辑：
+ *     - N.rect 带勾选框原始矩形/视口内判定/shadow 验证态文本；
+ *     - capTick 打 capRect / capTap；touchTap 打换算前后坐标 capXY；
+ *     - shouldInterceptRequest 记录 /event/cap/ 和 /cdn-cgi/ 请求。
+ *   一轮日志定位：CAP 请求发没发、点在哪、CF 层是否拦。
+ *
  * 【v20：对抗站点 GazeRuntimeGuard 定向封杀（2026-12-02）】
  *   真机 v19 探针实锤：站点新增内联 <script data-gaze-runtime-guard>，
  *     - namespacePattern /^g(?:0|[1-9a-f]{0,5})$/ + 15 个方法名 → 精确命中我们的注入对象；
@@ -720,7 +728,12 @@ public class Gaze extends Spider {
             "  var b=w.shadowRoot.querySelector('[part=checkbox]')||w.shadowRoot.querySelector('.captcha-trigger');" +
             "  if(!b) return '';" +
             "  var r=b.getBoundingClientRect(); if(!r||r.width<=0||r.height<=0) return '';" +
-            "  return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2,w:innerWidth,h:innerHeight}); };" +
+            // v21 诊断：x/y/w/h 保持原语义，额外带勾选框原始矩形 + 视口内判定 + 验证态文本
+            "  var cx=r.x+r.width/2, cy=r.y+r.height/2;" +
+            "  var st=''; try{ st=(w.shadowRoot.textContent||'').replace(/\\s+/g,' ').slice(0,60); }catch(e){}" +
+            "  return JSON.stringify({x:cx,y:cy,w:innerWidth,h:innerHeight," +
+            "   bw:Math.round(r.width),bh:Math.round(r.height),bx:Math.round(r.x),by:Math.round(r.y)," +
+            "   inview:(cy>=0&&cy<=innerHeight&&cx>=0&&cx<=innerWidth)?1:0,st:st}); };" +
             " N.list=function(){ return g.lists.length? g.lists[g.lists.length-1] : ''; };" +
             " N.eps=function(){" +
             "  var n=document.querySelectorAll('#g8f256a3e34dd0c56 [data-path]');" +
@@ -820,7 +833,10 @@ public class Gaze extends Spider {
             long now = System.currentTimeMillis();
             if (now - s.lastCapAt < 2500) return "wait"; // 挑战进行中，别打断
             s.lastCapAt = now;
-            if (touchTap(rect)) return "touch";
+            dlog("capRect " + rect); // v21 诊断：坐标/视口/验证态
+            boolean tapped = touchTap(rect);
+            dlog("capTap ok=" + tapped);
+            if (tapped) return "touch";
         }
         String r = g("cap()", 2000);
         return r == null ? "no-hook" : r;
@@ -854,6 +870,9 @@ public class Gaze extends Spider {
                         sy = d;
                     }
                     final float x = (float) (cx * sx), y = (float) (cy * sy);
+                    dlog("capXY css=(" + Math.round(cx) + "," + Math.round(cy) + ") dev=("
+                            + Math.round(x) + "," + Math.round(y) + ") scale="
+                            + String.format("%.2f", sx) + " wv=" + target.getWidth() + "x" + target.getHeight());
                     long t = android.os.SystemClock.uptimeMillis();
                     android.view.MotionEvent down = android.view.MotionEvent.obtain(
                             t, t, android.view.MotionEvent.ACTION_DOWN, x, y, 0);
@@ -966,8 +985,11 @@ public class Gaze extends Spider {
                     WebView v, android.webkit.WebResourceRequest r) {
                 try {
                     String u = r.getUrl() == null ? "" : r.getUrl().toString();
+                    // v21 诊断：把 CAP 挑战 / CDN 验证请求也记进来，看验证卡在哪一层
                     if (u.indexOf("_murl") >= 0 || u.indexOf("gaze_file_vl") >= 0
-                            || u.indexOf("play_source_group") >= 0) {
+                            || u.indexOf("play_source_group") >= 0
+                            || u.indexOf("/event/cap/") >= 0 || u.indexOf("/cdn-cgi/") >= 0
+                            || u.indexOf("filter_movielist") >= 0) {
                         dlog("net " + r.getMethod() + " " + u);
                     }
                     if (r.isForMainFrame() && "GET".equals(r.getMethod())
