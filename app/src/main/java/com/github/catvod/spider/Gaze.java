@@ -29,9 +29,19 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v19-probe
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v20
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
+ * 【v20：对抗站点 GazeRuntimeGuard 定向封杀（2026-12-02）】
+ *   真机 v19 探针实锤：站点新增内联 <script data-gaze-runtime-guard>，
+ *     - namespacePattern /^g(?:0|[1-9a-f]{0,5})$/ + 15 个方法名 → 精确命中我们的注入对象；
+ *     - pin(fetch/XHR/URL) → hook 装不上；命中后摘 cap-widget + 换「页面暂时不可用」。
+ *   ⇒ 两处改动：
+ *     1) 命名空间 g+hex → g_+hex（不匹配指纹）；
+ *     2) shouldInterceptRequest 拦 filter/play 主文档，把真 guard script 换成假 guard
+ *        （assert 恒 true、不 pin、不检测），cap-widget 正常渲染 → 真实触摸过 CAP 照常跑。
+ *   v19 的 snap() 探针保留，失败时继续 dump DOM 供诊断。
+ *
  * 【v19-probe：DOM 快照探针（2026-12-02）】
  *   真机日志（webhtv-adb-live.txt）：CAP 全程 no-widget、eps() 拿不到选集，
  *   v16-probe 时期却能拿 8 次直链。静态判不出站点改版还是 v18 双 WebView 时序问题。
@@ -197,6 +207,21 @@ public class Gaze extends Spider {
 
     private static final String DEFAULT_BASE = "https://gaze.red";
 
+    /**
+     * v20：站点 2026-12 新增内联 GazeRuntimeGuard，会 pin 死 fetch/XHR 并按命名空间指纹封杀。
+     * 这是替换用的「假 guard」：接口齐全、assert 恒 true，让 cap.js 的 A.assert() 通过，
+     * 但完全不做 pin 和检测 —— 于是我们的 hook 能正常装、cap-widget 不被摘。
+     * 只在主文档 HTML 里替换真 guard 的 <script data-gaze-runtime-guard>...</script>。
+     */
+    private static final String FAKE_GUARD_JS =
+            "<script data-gaze-runtime-guard>window.GazeRuntimeGuard={" +
+            "check:function(){return true;}," +
+            "assert:function(){return true;}," +
+            "protectResponse:function(r){return r;}," +
+            "readResponse:function(r,m,a){try{return r[m].apply(r,a||[]);}catch(e){throw e;}}," +
+            "protectWasm:function(){}" +
+            "};</script>";
+
     /** 等 onPageFinished 的上限；CF/慢网下等不到也继续（后面靠轮询）。 */
     private static final long PAGE_READY_MS = 12000;
     /** 首页列表总预算。首页现在走纯 HTTP（不需要 WebView/CAP），这条预算只影响分类页。
@@ -302,6 +327,47 @@ public class Gaze extends Spider {
             return new String(bos.toByteArray(), "UTF-8");
         } catch (Throwable t) {
             dlog("http err " + t);
+            return null;
+        } finally {
+            try {
+                if (in != null) in.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (c != null) c.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** v20：取主文档 HTML（带 WebView 的 UA + cookie），供 shouldInterceptRequest 替换 guard。
+     *  必须与 WebView 用同一个 UA，否则站点可能按 UA 返回不同页面结构。 */
+    private String httpGetDoc(String url, String cookie) {
+        java.net.HttpURLConnection c = null;
+        java.io.InputStream in = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(10000);
+            c.setRequestMethod("GET");
+            c.setRequestProperty("User-Agent", UA);
+            c.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            if (cookie != null && !cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+            int code = c.getResponseCode();
+            if (code / 100 != 2) {
+                dlog("doc http " + code + " " + url);
+                return null;
+            }
+            in = c.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+            return new String(bos.toByteArray(), "UTF-8");
+        } catch (Throwable t) {
+            dlog("doc err " + t);
             return null;
         } finally {
             try {
@@ -505,7 +571,9 @@ public class Gaze extends Spider {
     //     window.gzs={}       → 正常
     //   所以不能再赌「换个固定名字就安全」，改成每次进程随机，只挂一个对象。
     // ===================================================================
-    private static final String NS = "g" + Long.toHexString(System.nanoTime() & 0xffffffL);
+    // v20：guard 的 namespacePattern 是 /^g(?:0|[1-9a-f][0-9a-f]{0,5})$/，
+    // 老的 "g"+hex 正好命中。加下划线让它不匹配（"g_" 不是 hex），双保险。
+    private static final String NS = "g_" + Long.toHexString(System.nanoTime() & 0xffffffL);
 
     private static final String CAP_JS_T =
             "(function(){" +
@@ -889,8 +957,10 @@ public class Gaze extends Spider {
                 inject(v);
             }
 
-            /** 纯观察，不改请求：把页面自己发的关键请求记进日志。
-             *  _murl 的路径前缀是随机的（fetch_189c_murl），日志里看到才知道它长什么样。 */
+            /** v20：观察关键请求 + 拦截 filter/play 主文档，替换内联 RuntimeGuard。
+             *  guard 是 <script data-gaze-runtime-guard> 内联在 HTML 里的，页面解析时同步执行，
+             *  先 pin 死 fetch/XHR 再按命名空间指纹封杀 —— 注入脚本再晚也来不及。
+             *  唯一可靠的办法是在 HTML 层把它换掉，让页面根本不执行真 guard。 */
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(
                     WebView v, android.webkit.WebResourceRequest r) {
@@ -900,7 +970,28 @@ public class Gaze extends Spider {
                             || u.indexOf("play_source_group") >= 0) {
                         dlog("net " + r.getMethod() + " " + u);
                     }
-                } catch (Throwable ignored) {
+                    if (r.isForMainFrame() && "GET".equals(r.getMethod())
+                            && (u.indexOf("/filter") >= 0 || u.indexOf("/play/") >= 0)) {
+                        String ck = "";
+                        try {
+                            java.util.Map<String, String> hd = r.getRequestHeaders();
+                            if (hd != null) ck = hd.get("Cookie");
+                        } catch (Throwable ignored) {
+                        }
+                        if (ck == null) ck = "";
+                        String html = httpGetDoc(u, ck);
+                        if (html != null && html.indexOf("data-gaze-runtime-guard") >= 0) {
+                            String clean = html.replaceAll(
+                                    "(?s)<script[^>]*data-gaze-runtime-guard[^>]*>.*?</script>",
+                                    java.util.regex.Matcher.quoteReplacement(FAKE_GUARD_JS));
+                            dlog("guard patched " + u + " len=" + html.length() + "->" + clean.length());
+                            return new android.webkit.WebResourceResponse(
+                                    "text/html", "UTF-8",
+                                    new java.io.ByteArrayInputStream(clean.getBytes("UTF-8")));
+                        }
+                    }
+                } catch (Throwable t) {
+                    dlog("intercept err " + t);
                 }
                 return null;
             }
