@@ -29,9 +29,16 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v18
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v19-probe
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
+ * 【v19-probe：DOM 快照探针（2026-12-02）】
+ *   真机日志（webhtv-adb-live.txt）：CAP 全程 no-widget、eps() 拿不到选集，
+ *   v16-probe 时期却能拿 8 次直链。静态判不出站点改版还是 v18 双 WebView 时序问题。
+ *   ⇒ 只在 list-timeout / detail-reload / detail-empty 三处调 snap()，dump 页面
+ *     cap-widget/shadowRoot/checkbox、[data-path]、body 文本、自定义标签、script 列表。
+ *     纯只读诊断，不改任何播放/点击逻辑。
+ *
  * 【v18：列表 / 播放拆成两个独立 WebView（2026-11-25）】
  *   v17 用一把 this 锁串行 detail/fetchList/player，虽杜绝了并发导航抢占，
  *   但列表请求排在播放器（16~81s）后面等锁 → 列表超时「加载失败」（真机反馈）。
@@ -692,6 +699,26 @@ public class Gaze extends Spider {
             "  return JSON.stringify({hook:1,n:g.blobs.length,m:g.murls.length," +
             "   v:v?{rs:v.readyState,t:Math.round(v.currentTime||0),src:(v.currentSrc||'').slice(0,40)}:null," +
             "   href:(location.href||'').slice(-48)}); };" +
+            // ===== v19-probe：DOM 快照（纯诊断，只读不写）=====
+            // 真机 12-02 日志里 cap-widget / [data-path] 全都拿不到，静态判不出是站点改版
+            // 还是 v18 双 WebView 时序问题。失败时把页面真实结构 dump 出来定性。
+            " N.snap=function(){" +
+            "  var o={hook:1,href:(location.href||'').slice(-90),t:document.title||'',rs:document.readyState};" +
+            "  try{ var w=document.querySelectorAll('cap-widget'); o.cw=w.length;" +
+            "   var sh=0,bx=0; for(var i=0;i<w.length;i++){ if(w[i].shadowRoot){ sh++;" +
+            "    if(w[i].shadowRoot.querySelector('[part=checkbox]')||w[i].shadowRoot.querySelector('.captcha-trigger')) bx++; } }" +
+            "   o.cwsh=sh; o.box=bx; }catch(e){ o.cwe=String(e); }" +
+            "  try{ o.dp=document.querySelectorAll('[data-path]').length; }catch(e){}" +
+            "  try{ o.dp8=document.querySelectorAll('#g8f256a3e34dd0c56 [data-path]').length; }catch(e){}" +
+            "  try{ o.frm=document.querySelectorAll('iframe').length; }catch(e){}" +
+            "  try{ var tx=(document.body&&document.body.innerText)||''; o.bodylen=tx.length;" +
+            "   o.txt=tx.slice(0,500).replace(/\\s+/g,' '); }catch(e){}" +
+            "  try{ var al=[],ns=document.querySelectorAll('*'); for(var i=0;i<ns.length;i++){" +
+            "   var tg=ns[i].tagName.toLowerCase(); if(tg.indexOf('-')>0&&al.indexOf(tg)<0) al.push(tg); }" +
+            "   o.tags=al.slice(0,20); }catch(e){}" +
+            "  try{ var ss=[],sl=document.querySelectorAll('script[src]'); for(var i=0;i<sl.length;i++){" +
+            "   ss.push(String(sl[i].src||'').split('/').pop().slice(0,50)); } o.js=ss.slice(0,12); }catch(e){}" +
+            "  return JSON.stringify(o); };" +
             "})();";
 
     private static String capJs() {
@@ -1009,6 +1036,16 @@ public class Gaze extends Spider {
         }
     }
 
+    /** v19-probe：失败时 dump 页面 DOM 状态。纯诊断，失败也不影响主流程。 */
+    private void snap(String where) {
+        try {
+            String s = g("snap()", 3000);
+            dlog("SNAP " + where + " " + (s == null ? "no-hook" : s));
+        } catch (Throwable t) {
+            dlog("SNAP " + where + " err " + t);
+        }
+    }
+
     // ===================================================================
     // 列表：/filter[?mform=..] 页 → 点 CAP → 页面自己发 filter_movielist → 抓响应
     //   query 形如 "?mform=1"；空串表示「全部」。
@@ -1055,6 +1092,7 @@ public class Gaze extends Spider {
             sleep(900);
         }
         dlog("list timeout " + query + " round=" + round);
+        snap("list-timeout");
         return null;
     }
 
@@ -1404,6 +1442,7 @@ public class Gaze extends Spider {
                         && (raw == null || raw.length() <= 4)) {
                     reloaded = true;
                     dlog("detail reload no-widget mid=" + mid + " round=" + round);
+                    snap("detail-reload mid=" + mid);
                     load(base + "/play/" + mid, PAGE_READY_MS);
                     ensureHook();
                     continue;
@@ -1469,6 +1508,7 @@ public class Gaze extends Spider {
                 v.put("vod_remarks", "共 " + count + " 集");
             } else {
                 v.put("vod_remarks", "未取到集数（CAP 未过或页面结构变化）");
+                snap("detail-empty mid=" + mid);
             }
             list.put(v);
         } catch (Throwable t) {
