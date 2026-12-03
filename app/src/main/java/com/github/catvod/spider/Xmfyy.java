@@ -177,43 +177,127 @@ public class Xmfyy extends Spider {
         }
     }
 
-    /** 调 /api/play-url 拿某集某线路的 m3u8 直链；失败返回 null（调用方顺延/重试） */
+    /**
+     * 调 /api/play-url 拿某集某线路的 m3u8 直链；失败返回 null（调用方顺延/重试）。
+     * <p>
+     * 【2026-12-03 关键修复】不能只凭 api 的 code=200 就当"能播"：
+     * qiyi/youku/covip 走 svip.kfhhw.com 代理池，它 302 的目标随机——
+     * 有时给正常爱奇艺/优酷 CDN，有时给已失效的 aibox.eu.org/110（402 Payment required），
+     * 直接把这种 url 交给壳子 → 播放失败，且多源顺延根本不会触发。
+     * ⇒ 这里必须实际跟随重定向把 m3u8 拉一次，校验正文确实以 #EXTM3U 开头才算成功；
+     *   成功则返回【最终落地 URL】（壳子不必再跟一次 302，更稳），失败返回 null 让调用方顺延下一线路。
+     *   jsm3u8/bfzym3u8 走独立域名、不经过该代理池，302 后内容正常，不受影响。
+     */
     private String playUrl(int vodId, String playFrom, int index) {
         String url = host + "/api/play-url?vodId=" + vodId
                 + "&playFrom=" + URLEncoder.encode(playFrom)
                 + "&index=" + index;
+        String purl = fetchText(url, false);   // api JSON
+        if (purl == null || purl.isEmpty()) {
+            log("play-url " + playFrom + " ep" + index + " 无响应");
+            return null;
+        }
+        try {
+            JSONObject j = new JSONObject(purl);
+            if (j.optInt("code", -1) != 200) {
+                log("play-url " + playFrom + " ep" + index + " code=" + j.optInt("code", -1) + " msg=" + j.optString("msg"));
+                return null;
+            }
+            String m3u8 = j.optString("url", "");
+            if (!m3u8.startsWith("http")) return null;
+
+            // 跟随 302 校验 m3u8 正文；成功返回最终落地 URL，失败返回 null
+            String verified = verifyM3u8(m3u8);
+            if (verified == null) {
+                log("play-url " + playFrom + " ep" + index + " m3u8 落地无效(非 #EXTM3U)，顺延");
+                return null;
+            }
+            return verified;
+        } catch (Exception e) {
+            log("play-url 异常 " + playFrom + " ep" + index + " " + e);
+            return null;
+        }
+    }
+
+    /**
+     * 跟随重定向拉 m3u8 正文，校验以 #EXTM3U 开头（容忍 BOM/空白）。
+     *
+     * @return 通过校验的最终落地 URL；失败返回 null
+     */
+    private String verifyM3u8(String startUrl) {
+        String cur = startUrl;
+        HttpURLConnection c = null;
+        for (int hop = 0; hop < 6; hop++) {
+            try {
+                URL u = new URL(cur);
+                c = (HttpURLConnection) u.openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(12000);
+                c.setRequestMethod("GET");
+                c.setRequestProperty("User-Agent", UA);
+                c.setRequestProperty("Referer", REFERER);
+                c.setRequestProperty("Accept", "*/*");
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = c.getHeaderField("Location");
+                    c.disconnect();
+                    c = null;
+                    if (loc == null || loc.isEmpty()) return null;
+                    cur = new URL(u, loc).toString();   // 处理相对 Location
+                    continue;
+                }
+                if (code != 200) {
+                    log("verifyM3u8 " + code + " @ " + cur.substring(0, Math.min(90, cur.length())));
+                    return null;
+                }
+                try (InputStream in = c.getInputStream();
+                     BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    StringBuilder sb = new StringBuilder();
+                    char[] buf = new char[4096];
+                    int n;
+                    // 只读前若干字节足够判断
+                    while ((n = br.read(buf)) > 0 && sb.length() < 8192) sb.append(buf, 0, n);
+                    String head = sb.toString().replace("\uFEFF", "").trim();
+                    if (head.startsWith("#EXTM3U")) return cur;
+                    log("verifyM3u8 非播放列表 @ " + cur.substring(0, Math.min(90, cur.length()))
+                            + " head=" + head.substring(0, Math.min(50, head.length())).replace("\n", " "));
+                    return null;
+                }
+            } catch (Exception e) {
+                log("verifyM3u8 异常 hop" + hop + " " + e);
+                return null;
+            } finally {
+                if (c != null) { c.disconnect(); c = null; }
+            }
+        }
+        log("verifyM3u8 重定向超过 6 跳");
+        return null;
+    }
+
+    /** GET 纯文本（不跟随重定向）；失败返回 null */
+    private String fetchText(String url, boolean followRedirect) {
         HttpURLConnection c = null;
         try {
-            URL u = new URL(url);
-            c = (HttpURLConnection) u.openConnection();
-            c.setInstanceFollowRedirects(false);
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setInstanceFollowRedirects(followRedirect);
             c.setConnectTimeout(8000);
             c.setReadTimeout(12000);
             c.setRequestMethod("GET");
             c.setRequestProperty("User-Agent", UA);
             c.setRequestProperty("Referer", REFERER);
             int code = c.getResponseCode();
-            if (code != 200) {
-                log("play-url " + playFrom + " ep" + index + " -> " + code);
-                return null;
-            }
+            if (code != 200) return null;
             try (InputStream in = c.getInputStream();
                  BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
                 StringBuilder sb = new StringBuilder();
                 char[] buf = new char[8192];
                 int n;
                 while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
-                String body = sb.toString();
-                JSONObject j = new JSONObject(body);
-                if (j.optInt("code", -1) != 200) {
-                    log("play-url " + playFrom + " ep" + index + " code=" + j.optInt("code", -1) + " msg=" + j.optString("msg"));
-                    return null;
-                }
-                String purl = j.optString("url", "");
-                return purl.startsWith("http") ? purl : null;
+                return sb.toString();
             }
         } catch (Exception e) {
-            log("play-url 异常 " + playFrom + " ep" + index + " " + e);
+            log("fetchText 异常 " + e);
             return null;
         } finally {
             if (c != null) c.disconnect();
