@@ -75,7 +75,6 @@ public class XiaoMiFeng extends Spider {
      * init.type_list 只有 0全部 / 1电影 / 2剧集 / 3综艺 / 4动漫。
      */
     private static final String[][] CATES = {
-            {"2_大陆", "国产剧"},
             {"2", "剧集"},
             {"1", "电影"},
             {"4", "动漫"},
