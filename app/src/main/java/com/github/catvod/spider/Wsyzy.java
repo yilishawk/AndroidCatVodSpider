@@ -29,10 +29,10 @@ public class Wsyzy extends Spider {
     // ========================================================
 
     // 主接口：负责分类 + 列表 + 详情主线路
-    private static final String MAIN_API = "https://caiji.xgzyapi.com/api.php/provide/vod";
+    private static final String MAIN_API = "http://caiji.jjzyapi.com/api.php/provide/vod";
 
     // 主接口 suggest 搜索（优先使用）
-    private static final String SEARCH_API = "https://caiji.xgzyapi.com/index.php/ajax/suggest.html?mid=1";
+    private static final String SEARCH_API = "https://caiji.jjzyapi.com/index.php/ajax/suggest.html?mid=1";
 
     // 副接口列表：要加新源只需在这里追加一行
     // SearchMode.PROVIDE_VOD     → ?ac=videolist&wd=  （标准苹果CMS采集接口，baseUrl需填完整接口地址，可带 /from/xxx 指定线路）
@@ -40,13 +40,11 @@ public class Wsyzy extends Spider {
     //                                如需指定采集线路，detailPath 传 "/from/xxx"，会拼在详情接口路径后面）
     // SearchMode.APIJSON_DETAIL  → ?wd=xxx&ac=detail  （搜索详情合一接口，一次请求直接返回匹配详情，baseUrl填完整接口地址）
     private static final ExtraSource[] SOURCES = {
-            new ExtraSource("备吉吉", "http://caiji.jjzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备芒果", "https://caiji.mgzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod",                SearchMode.PROVIDE_VOD),
-            new ExtraSource("备电影天堂", "https://caiji.dyttzyapi.com", SearchMode.SUGGEST, "/from/dyttm3u8"),
+            new ExtraSource("备电影天堂", "https://api.dyttcj.com", SearchMode.SUGGEST, "/from/dyttm3u8"),
             new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php",                    SearchMode.PROVIDE_VOD),
             new ExtraSource("备无尽", "https://api.wujinapi.me/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
-            new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备红牛", "https://www.hongniuzy2.com", SearchMode.PROVIDE_VOD, "/from/hnm3u8"),
 
             // new ExtraSource("备3", "https://xxx.com/api.php/provide/vod",                       SearchMode.PROVIDE_VOD),
