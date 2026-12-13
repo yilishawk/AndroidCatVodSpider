@@ -234,7 +234,7 @@ public class TeGou extends Spider {
 
     private JSONObject item(JSONObject v) {
         JSONObject o = new JSONObject();
-        String id = String.valueOf(v.opt("vod_id", ""));
+        String id = v.optString("vod_id", "");
         o.put("vod_id", id);
         o.put("vod_name", v.optString("vod_name", ""));
         String pic = v.optString("vod_pic", "");
@@ -277,6 +277,28 @@ public class TeGou extends Spider {
                     JSONObject v = arr.optJSONObject(i);
                     if (v != null && !banned(v.optString("vod_name", ""))) out.put(item(v));
                 }
+            }
+        }
+        return out;
+    }
+
+    /** 按分类 type_id 过滤 index_video 各区块的 vlist（区块本身带 type_id） */
+    private JSONArray videosByType(String tid) {
+        JSONArray out = new JSONArray();
+        JSONObject j = api("/tgapp.php/v6/index_video");
+        if (j == null) return out;
+        JSONArray blocks = j.optJSONArray("data");
+        if (blocks == null) return out;
+        for (int b = 0; b < blocks.length(); b++) {
+            JSONObject block = blocks.optJSONObject(b);
+            if (block == null) continue;
+            // 区块的 type_id 精确匹配；不匹配则跳过（不臆造接口、不塞无关内容）
+            if (!tid.equals(block.optString("type_id", ""))) continue;
+            JSONArray arr = block.optJSONArray("vlist");
+            if (arr == null) continue;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject v = arr.optJSONObject(i);
+                if (v != null && !banned(v.optString("vod_name", ""))) out.put(item(v));
             }
         }
         return out;
@@ -339,7 +361,7 @@ public class TeGou extends Spider {
             }
             for (JSONObject c : ordered) {
                 classes.put(new JSONObject()
-                        .put("type_id", String.valueOf(c.opt("type_id", "")))
+                        .put("type_id", c.optString("type_id", ""))
                         .put("type_name", c.optString("type_name", "")));
             }
             // 凯哥定制：首页 list 恒空
@@ -415,9 +437,10 @@ public class TeGou extends Spider {
                     v.put("vod_remarks", meta.optString("vod_remarks", ""));
                     v.put("vod_year", meta.optString("vod_year", ""));
                 }
-                v.put("vod_content", "详情接口返回 hybrid-v1 加密信封，无法静态解密；播放 token 未能获取。可通过 extend 的 tokenMap 注入真机抓到的 token。");
-                v.put("vod_play_from", "特狗$$$");
-                v.put("vod_play_url", "未获取到播放token$" + vodId);
+                v.put("vod_content", "详情接口返回 hybrid-v1 加密信封，无法静态解密，播放 token 未能获取。"
+                        + "可通过 extend 的 tokenMap 注入真机抓到的 token："
+                        + "{\"tokenMap\":{\"" + vodId + "\":\"tgvr2-YYYYMMDD/XXXXXXXXXX-tg\"}}");
+                // 拿不到 token 就不放播放线路（不留假占位），由上层如实显示"无播放源"
                 out.put(v);
                 ret.put("list", out);
                 return ret.toString();
