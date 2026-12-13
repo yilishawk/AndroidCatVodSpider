@@ -6,6 +6,7 @@ import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.SpiderDebug;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -232,7 +233,7 @@ public class TeGou extends Spider {
         return false;
     }
 
-    private JSONObject item(JSONObject v) {
+    private JSONObject item(JSONObject v) throws JSONException {
         JSONObject o = new JSONObject();
         String id = v.optString("vod_id", "");
         o.put("vod_id", id);
@@ -256,7 +257,7 @@ public class TeGou extends Spider {
         return "";
     }
 
-    private JSONArray vlist(String path) {
+    private JSONArray vlist(String path) throws JSONException {
         JSONArray out = new JSONArray();
         JSONObject j = api(path);
         if (j == null) return out;
@@ -283,7 +284,7 @@ public class TeGou extends Spider {
     }
 
     /** 按分类 type_id 过滤 index_video 各区块的 vlist（区块本身带 type_id） */
-    private JSONArray videosByType(String tid) {
+    private JSONArray videosByType(String tid) throws JSONException {
         JSONArray out = new JSONArray();
         JSONObject j = api("/tgapp.php/v6/index_video");
         if (j == null) return out;
@@ -304,7 +305,7 @@ public class TeGou extends Spider {
         return out;
     }
 
-    private JSONArray indexVideos() {
+    private JSONArray indexVideos() throws JSONException {
         JSONArray out = new JSONArray();
         JSONObject j = api("/tgapp.php/v6/index_video");
         if (j == null) return out;
@@ -326,7 +327,7 @@ public class TeGou extends Spider {
     // ==================== Spider 接口 ====================
 
     @Override
-    public String homeContent(boolean filter) {
+    public String homeContent(boolean filter) throws JSONException {
         JSONObject home = new JSONObject();
         JSONArray classes = new JSONArray();
         JSONObject filters = new JSONObject();
@@ -376,7 +377,7 @@ public class TeGou extends Spider {
     }
 
     @Override
-    public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) {
+    public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) throws JSONException {
         JSONObject ret = new JSONObject();
         JSONArray list = new JSONArray();
         int p = 1;
@@ -403,7 +404,7 @@ public class TeGou extends Spider {
     }
 
     @Override
-    public String detailContent(List<String> ids) {
+    public String detailContent(List<String> ids) throws JSONException {
         JSONObject ret = new JSONObject();
         JSONArray out = new JSONArray();
         if (ids == null || ids.isEmpty()) return ret.put("list", out).toString();
@@ -457,7 +458,7 @@ public class TeGou extends Spider {
     }
 
     /** 从首页/排行榜的明文列表里按 vod_id 找一条元数据 */
-    private JSONObject findMeta(String vodId) {
+    private JSONObject findMeta(String vodId) throws JSONException {
         try {
             JSONArray all = indexVideos();
             for (int i = 0; i < all.length(); i++) {
@@ -474,18 +475,18 @@ public class TeGou extends Spider {
     }
 
     @Override
-    public String searchContent(String key, boolean quick) {
+    public String searchContent(String key, boolean quick) throws JSONException {
         return search(key, 1);
     }
 
     @Override
-    public String searchContent(String key, boolean quick, String pg) {
+    public String searchContent(String key, boolean quick, String pg) throws JSONException {
         int p = 1;
         try { p = Integer.parseInt(pg == null ? "1" : pg); } catch (Exception ignored) { }
         return search(key, p);
     }
 
-    private String search(String key, int pg) {
+    private String search(String key, int pg) throws JSONException {
         JSONObject ret = new JSONObject();
         JSONArray list = new JSONArray();
         if (key == null || key.trim().isEmpty()) return ret.put("list", list).toString();
@@ -501,7 +502,7 @@ public class TeGou extends Spider {
     }
 
     @Override
-    public String playerContent(String flag, String id, List<String> vipFlags) {
+    public String playerContent(String flag, String id, List<String> vipFlags) throws JSONException {
         JSONObject ret = new JSONObject();
         ret.put("parse", 0);
         ret.put("url", "");
