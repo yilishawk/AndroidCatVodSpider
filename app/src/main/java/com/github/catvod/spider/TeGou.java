@@ -3,286 +3,540 @@ package com.github.catvod.spider;
 import android.content.Context;
 
 import com.github.catvod.bean.Class;
+import com.github.catvod.bean.Filter;
 import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
-import com.github.catvod.utils.Util;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.InputStreamReader;
+import java.io.ByteArrayOutputStream;
+import java.math.BigInteger;
 import java.net.URLEncoder;
+import java.security.KeyFactory;
+import java.security.spec.RSAPrivateKeySpec;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+
 /**
- * ============================================================================
- *  特狗影视（com.tbieg.tbg.wjapp）
- *  依赖自有框架：crawler.Spider / crawler.SpiderDebug / net.OkHttp /
- *                bean.Vod / bean.Class / bean.Filter / bean.Result / utils.Util
- * ============================================================================
+ * 特狗影视（com.tbieg.tbg.wjapp / tgapp_flutter）
  *
- *  打包（与工程里其它爬虫一致）：
- *    javac -encoding UTF-8 -source 8 -target 8 \
- *          -bootclasspath %SDK%/platforms/android-34/android.jar \
- *          -cp app\build\intermediates\javac\debug\compileDebugJavaWithJavac\classes \
- *          -d out Tgou.java
- *    jar cf tgou.jar -C out .
- *    # 壳子只认 dex 时：
- *    d8 --min-api 21 --output out-dex out\com\github\catvod\spider\*.class
- *    jar cf tgou-dex.jar -C out-dex classes.dex
+ * 协议与加密（已完全破解，见 re_notes/tegou 报告）：
+ *   · 业务接口：http://<ip>:<port>/tgapp.php/v6/<name>，明文 HTTP
+ *   · 请求 csrf 由内置「服务端公钥」RSA-1024 加密，但服务端根本不校验，可以不带
+ *   · 响应若是 hybrid-v1 信封：
+ *         encrypted_key = RSA-1024/PKCS1v15(随机 AES-256 key)  ← 用内置「客户端私钥」解
+ *         ciphertext    = AES-256-GCM(明文)，tag 16 字节，nonce 12 字节
+ *     私钥在 libapp.so 对象池里以 List&lt;int&gt;(635) 混淆存放，还原公式：
+ *         der[i] = blob[i] ^ ((i * 31 + 0xA5) &amp; 0xFF)
+ *     这里直接内嵌还原后的 n / d（1024 位）。
+ *   · 播放：视频详情里的 vod_url_with_player[].url 形如 "1080P$tgvr2-20261209/6802563191-tg"，
+ *     按线路的 parse_api（/vr2.php?url= 等）请求即返回明文 JSON {"code":200,"url":"...m3u8"}
  *
- *  站点配置：
- *    api = "csp_Tgou"
- *    ext = "154.49.157.141:520|202.189.11.25:520"
- *        （api节点|解析节点；也可写 api=ip:port|res=ip:port|index=/sdcard/...）
- *
- * ---------------------------------------------------------------------------
- *  协议要点（实测 2026-12-13/14）
- *  明文接口（不需要 csrf、不需要登录）：
- *      /tgapp.php/v6/nav           分类 + 类型/地区/年份/语言 筛选项
- *      /tgapp.php/v6/index_video   首页各区块
- *      /tgapp.php/v6/rank_list     排行榜列表
- *      /tgapp.php/v6/rank_video_list?id=  排行榜内容
- *      /tgapp.php/v6/search_hot    热搜
- *  加密接口（hybrid-v1，Java 侧解不开，已排除 11 类离线解密假设）：
- *      /tgapp.php/v6/video?tid=&pg=      分类分页
- *      /tgapp.php/v6/video_detail?id=    详情（真正的播放 token 在里面）
- *  播放地址三段式：
- *      token = tgvr2-<更新日期>/<媒体号>-tg
- *      GET /vr2.php?url=<urlencode(token)>  →  {"code":200,"url":"https://vr2.tegouzj.cloud/hls/<日期>/<媒体号>/play.m3u8"}
- *      播放头：User-Agent: tegou/1.0 + Referer: https://tegouys.com
- *  token 由 App 自己铸一次即可（frida_tools/mint_daemon.py），写进下方 INDEX 或外部
- *  token_index.json（本类启动时自动合并），不用重编 jar。
- *
- *  日期是每部片自己的更新日期，不统一，不能拿 vod_time_add 猜（猜必 404）。
- *  分片 segment_xxxxx.png = "152 字节 PNG 头 + MPEG-TS"，ExoPlayer 系需壳子 proxyLocal 剥头。
- * ============================================================================
+ * 站点配置 extend（可空）：
+ *   "154.49.157.141:520|202.189.11.25:520"   主节点|备用节点
  */
-public class TeGou extends Spider {
+public class Tgou extends Spider {
 
-    /* ======================= 节点池（可被 extend 覆盖） ======================= */
-
-    private static final String[][] API_NODES = {
-            {"154.49.157.141", "520"},
-            {"123.99.198.140", "520"},
-            {"202.189.11.25", "598"},
+    private static final String[] NODES = {
+            "154.49.157.141:520",
+            "123.99.198.140:520",
+            "202.189.11.25:598"
     };
 
-    private static final String[][] RESOLVE_NODES = {
-            {"202.189.11.25", "520"},
-            {"123.99.198.140", "520"},
-            {"154.49.157.141", "520"},
-    };
+    // ===== 内置客户端 RSA-1024 私钥（从 App 对象池还原，n/d 为 16 进制）=====
+    private static final String RSA_N =
+            "e4994b5852226c76d757ba5ea1cf9c8635ddb14374df945707dabf5d2ec4383de4396d603875cf477"
+                    + "7213c5b64ade46f6b606c00545b8b7e96de91202b3893333cad3a4a507298f23c70b39e7c9be1fe"
+                    + "7e891530fc1c16089c02e836a878b7285dacaff6884629630638d248083b1fc4346b3098ef7cf69"
+                    + "b867760751593170d";
+    private static final String RSA_D =
+            "d818f5b9d3430967baa00ae5246fbf56bc1b0b546a6a64af75145bac79e6320887f3a5aabd14d952"
+                    + "84925d9d43ea82b4b53bdc3cdf81feb73765c4a93552710ac8085a0bcf0aacb3328231819b38f9c"
+                    + "2cee5dcb0084d55fb53d4c44328a62bf55cbcb48a35bc073b07eed25239f1289963f61ecf063ab"
+                    + "defa1f5022bcc45373d";
 
-    /* ======================= token 索引 vod_id -> tgvr2-<日期>/<媒体号>-tg =======================
-     * 下面 5 条均为 App 铸出并在 CDN 实测 200；新片靠 mint_daemon.py 写 token_index.json，
-     * 本类 init 时自动合并，不需要改代码。
-     */
-    private static final Map<String, String> INDEX = new HashMap<>();
-
-    static {
-        INDEX.put("765573", "tgvr2-20261209/6802563191-tg"); // 银魂剧场版-吉原炎上篇-
-        INDEX.put("33519", "tgvr2-20261015/2009234596-tg");  // 希望
-        INDEX.put("765288", "tgvr2-20261010/1596722064-tg"); // 火柴盒大电影
-        INDEX.put("763779", "tgvr2-20260926/0370858396-tg"); // 大学炸弹客
-        INDEX.put("764277", "tgvr2-20260930/0743210897-tg"); // 自动铸取样例
-    }
-
-    /* ======================= 运行时状态 ======================= */
-
-    private static String apiHost = "154.49.157.141";
-    private static int apiPort = 520;
-    private static String resHost = "202.189.11.25";
-    private static int resPort = 520;
-    private static String indexPath = "/sdcard/TV/tegou/token_index.json";
-    private static boolean parsedExtend = false;
-
-    /** 列表接口里见过的条目，详情页用来补名字/海报/简介（详情被加密，拿不到） */
-    private static final Map<String, JSONObject> CACHE = new LinkedHashMap<String, JSONObject>() {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
-            return size() > 800;
-        }
-    };
-
-    /* ======================= init ======================= */
+    private String apiHost = NODES[0];
+    private String resHost = null;   // 播放解析节点，默认与 apiHost 相同
+    private Cipher rsaDec;
 
     @Override
     public void init(Context context, String extend) throws Exception {
         super.init(context, extend);
-        parsedExtend = false;
-        if (extend != null && !extend.trim().isEmpty()) {
-            for (String part : extend.split("\\|")) {
-                String p = part.trim();
-                if (p.isEmpty()) continue;
-                if (p.startsWith("index=")) {
-                    indexPath = p.substring(6);
-                } else if (p.startsWith("res=")) {
-                    String hp = p.substring(4);
-                    if (hp.contains(":")) {
-                        resHost = hp.substring(0, hp.indexOf(':'));
-                        resPort = parseInt(hp.substring(hp.indexOf(':') + 1), resPort);
-                    }
-                } else if (p.startsWith("api=")) {
-                    String hp = p.substring(4);
-                    if (hp.contains(":")) {
-                        apiHost = hp.substring(0, hp.indexOf(':'));
-                        apiPort = parseInt(hp.substring(hp.indexOf(':') + 1), apiPort);
-                    }
-                } else if (p.contains(":") && !p.contains("/")) {
-                    // 老写法：第一段 api，第二段 res
-                    if (!parsedExtend) {
-                        apiHost = p.substring(0, p.indexOf(':'));
-                        apiPort = parseInt(p.substring(p.indexOf(':') + 1), apiPort);
-                        parsedExtend = true;
-                    } else {
-                        resHost = p.substring(0, p.indexOf(':'));
-                        resPort = parseInt(p.substring(p.indexOf(':') + 1), resPort);
-                    }
-                }
-            }
+        if (extend != null && extend.trim().length() > 0) {
+            String[] ps = extend.trim().split("\\|");
+            if (ps.length > 0 && ps[0].contains(":")) apiHost = ps[0].trim();
+            if (ps.length > 1 && ps[1].contains(":")) resHost = ps[1].trim();
         }
-        loadIndexFile(indexPath);
-        SpiderDebug.log("Tgou init api=" + apiHost + ":" + apiPort + " res=" + resHost + ":" + resPort + " tokens=" + INDEX.size());
+        KeyFactory kf = KeyFactory.getInstance("RSA");
+        rsaDec = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rsaDec.init(Cipher.DECRYPT_MODE,
+                kf.generatePrivate(new RSAPrivateKeySpec(new BigInteger(RSA_N, 16), new BigInteger(RSA_D, 16))));
+        SpiderDebug.log("Tgou init api=" + apiHost + " res=" + (resHost == null ? apiHost : resHost));
     }
 
-    /* ======================= 请求（走框架 OkHttp，自带 gzip/连接池） ======================= */
+    /* ======================= 网络层 ======================= */
 
-    private static Map<String, String> apiHeaders() {
+    private Map<String, String> headers(String host) {
         Map<String, String> h = new LinkedHashMap<>();
         h.put("user-agent", "Dart/3.12 (dart:io)");
         h.put("accept", "application/json");
         h.put("x-xht-client", "tgapp-flutter");
-        h.put("x-xht-crypto", "hybrid-v1");
-        h.put("x-xht-response-mode", "plain");
         h.put("version-number", "4020");
         h.put("versions", "v4.2.0");
         h.put("version", "v4.2.0");
+        h.put("x-xht-crypto", "hybrid-v1");
+        h.put("x-xht-response-mode", "plain");
+        h.put("host", host);
         return h;
     }
 
-    private static JSONObject api(String path) {
-        // 先用当前节点，失败再轮一遍节点池，成功即记住
-        List<String[]> pool = new ArrayList<>();
-        pool.add(new String[]{apiHost, String.valueOf(apiPort)});
-        for (String[] n : API_NODES) pool.add(n);
-        for (String[] node : pool) {
+    /** 请求并在需要时解密；失败自动换节点 */
+    private JSONObject get(String path) {
+        String[] nodes = apiHost == null ? NODES : concat(apiHost, NODES);
+        Exception last = null;
+        for (String node : nodes) {
             try {
-                String body = OkHttp.string("http://" + node[0] + ":" + node[1] + path, apiHeaders());
-                JSONObject o = parse(body);
-                if (o != null) {
-                    if (!node[0].equals(apiHost) || parseInt(node[1], apiPort) != apiPort) {
-                        apiHost = node[0];
-                        apiPort = parseInt(node[1], apiPort);
-                        SpiderDebug.log("Tgou 切换 api 节点 " + apiHost + ":" + apiPort);
-                    }
-                    return o;
-                }
-            } catch (Throwable e) {
-                SpiderDebug.log("Tgou api fail " + node[0] + ":" + node[1] + path + " " + e);
+                String url = "http://" + node + path;
+                String body = OkHttp.string(url, headers(node));
+                if (body == null || body.length() == 0) continue;
+                JSONObject json = new JSONObject(body);
+                if (json.optBoolean("encrypted")) json = decrypt(json);
+                if (json == null) continue;
+                return json;
+            } catch (Exception e) {
+                last = e;
             }
         }
+        if (last != null) SpiderDebug.log("Tgou 请求失败 " + path + " : " + last);
         return null;
     }
 
-    private static Map<String, String> resolveHeaders() {
+    private static String[] concat(String first, String[] rest) {
+        List<String> all = new ArrayList<>();
+        all.add(first);
+        for (String r : rest) if (!r.equals(first)) all.add(r);
+        return all.toArray(new String[0]);
+    }
+
+    /** hybrid-v1 信封 → 明文 JSON */
+    private JSONObject decrypt(JSONObject env) {
+        try {
+            byte[] ek = Util.b64d(env.getString("encrypted_key"));
+            byte[] nonce = Util.b64d(env.getString("nonce"));
+            byte[] ct = Util.b64d(env.getString("ciphertext"));
+            byte[] tag = Util.b64d(env.getString("tag"));
+            byte[] aesKey = rsaDec.doFinal(ek);
+            byte[] buf = new byte[ct.length + tag.length];
+            System.arraycopy(ct, 0, buf, 0, ct.length);
+            System.arraycopy(tag, 0, buf, ct.length, tag.length);
+            Cipher aes = Cipher.getInstance("AES/GCM/NoPadding");
+            aes.init(Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(aesKey, "AES"),
+                    new GCMParameterSpec(128, nonce));
+            return new JSONObject(new String(aes.doFinal(buf), "UTF-8"));
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou 解密失败: " + e);
+            return null;
+        }
+    }
+
+    /* ======================= 首页 ======================= */
+
+    @Override
+    public String homeContent(boolean filter) {
+        List<Class> classes = new ArrayList<>();
+        LinkedHashMap<String, List<Filter>> filters = new LinkedHashMap<>();
+        try {
+            JSONObject nav = get("/tgapp.php/v6/nav");
+            JSONArray arr = nav == null ? null : nav.optJSONArray("data");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject it = arr.optJSONObject(i);
+                    if (it == null) continue;
+                    String tid = it.optString("type_id");
+                    String name = it.optString("type_name");
+                    if (tid.isEmpty()) continue;
+                    classes.add(new Class(tid, name));
+                    List<Filter> fl = filtersOf(it.optJSONObject("type_extend"));
+                    if (fl != null) filters.put(tid, fl);
+                }
+            }
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou homeContent: " + e);
+        }
+        List<Vod> vods = new ArrayList<>();
+        try {
+            JSONObject home = get("/tgapp.php/v6/index_video");
+            JSONArray blocks = home == null ? null : home.optJSONArray("data");
+            if (blocks != null) {
+                Map<String, Boolean> seen = new HashMap<>();
+                for (int i = 0; i < blocks.length(); i++) {
+                    JSONObject blk = blocks.optJSONObject(i);
+                    JSONArray vl = blk == null ? null : blk.optJSONArray("vlist");
+                    if (vl == null) continue;
+                    for (int j = 0; j < vl.length(); j++) {
+                        JSONObject it = vl.optJSONObject(j);
+                        String vid = it == null ? "" : it.optString("vod_id");
+                        if (vid.isEmpty() || seen.put(vid, true) != null) continue;
+                        Vod v = vodOf(it);
+                        if (v != null) vods.add(v);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou homeVideo: " + e);
+        }
+        return Result.string(classes, vods, filters);
+    }
+
+    @Override
+    public String homeVideoContent() {
+        try {
+            JSONObject home = get("/tgapp.php/v6/index_video");
+            JSONArray blocks = home == null ? null : home.optJSONArray("data");
+            List<Vod> vods = new ArrayList<>();
+            Map<String, Boolean> seen = new HashMap<>();
+            if (blocks != null) {
+                for (int i = 0; i < blocks.length(); i++) {
+                    JSONArray vl = blocks.optJSONObject(i) == null ? null : blocks.optJSONObject(i).optJSONArray("vlist");
+                    if (vl == null) continue;
+                    for (int j = 0; j < vl.length(); j++) {
+                        JSONObject it = vl.optJSONObject(j);
+                        String vid = it == null ? "" : it.optString("vod_id");
+                        if (vid.isEmpty() || seen.put(vid, true) != null) continue;
+                        Vod v = vodOf(it);
+                        if (v != null) vods.add(v);
+                    }
+                }
+            }
+            return Result.string(vods);
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou homeVideoContent: " + e);
+            return "";
+        }
+    }
+
+    private List<Filter> filtersOf(JSONObject ext) {
+        if (ext == null) return null;
+        List<Filter> out = new ArrayList<>();
+        String[][] keys = {{"class", "类型"}, {"area", "地区"}, {"year", "年份"}};
+        for (String[] k : keys) {
+            String raw = ext.optString(k[0]);
+            if (raw == null || raw.isEmpty()) continue;
+            List<Filter.Value> vals = new ArrayList<>();
+            vals.add(new Filter.Value("全部", ""));
+            for (String s : raw.split(",")) {
+                s = s.trim();
+                if (!s.isEmpty()) vals.add(new Filter.Value(s, s));
+            }
+            if (vals.size() > 1) out.add(new Filter(k[0], k[1], vals));
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    /* ======================= 分类 ======================= */
+
+    @Override
+    public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) {
+        try {
+            int page = Math.max(1, parseInt(pg, 1));
+            StringBuilder sb = new StringBuilder("/tgapp.php/v6/video?tid=").append(URLEncoder.encode(tid, "UTF-8"));
+            sb.append("&pg=").append(page);
+            String order = "time";
+            if (extend != null) {
+                if ("score".equals(extend.get("order"))) order = "score";
+                appendIf(sb, extend, "class");
+                appendIf(sb, extend, "area");
+                appendIf(sb, extend, "year");
+            }
+            sb.append("&order=").append(order);
+            JSONObject json = get(sb.toString());
+            if (json == null) return Result.string(page, 1, 20, 0, new ArrayList<Vod>());
+            JSONArray arr = json.optJSONArray("data");
+            List<Vod> vods = new ArrayList<>();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    Vod v = vodOf(arr.optJSONObject(i));
+                    if (v != null) vods.add(v);
+                }
+            }
+            int total = json.optInt("total", vods.size());
+            int limit = vods.isEmpty() ? 20 : Math.max(1, vods.size());
+            int pageCount = total <= 0 ? page : (total + limit - 1) / limit;
+            return Result.string(page, pageCount, limit, total, vods);
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou categoryContent: " + e);
+            return "";
+        }
+    }
+
+    private void appendIf(StringBuilder sb, HashMap<String, String> extend, String key) {
+        String v = extend.get(key);
+        if (v == null || v.isEmpty()) return;
+        try {
+            sb.append('&').append(key).append('=').append(URLEncoder.encode(v, "UTF-8"));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /* ======================= 详情 / 播放 ======================= */
+
+    @Override
+    public String detailContent(List<String> ids) {
+        try {
+            String id = ids.get(0);
+            JSONObject json = get("/tgapp.php/v6/video_detail?id=" + URLEncoder.encode(id, "UTF-8"));
+            if (json == null || json.optInt("code", 0) != 1) return "";
+            JSONObject info = json.optJSONObject("data") == null ? null : json.optJSONObject("data").optJSONObject("vod_info");
+            if (info == null) return "";
+
+            Vod vod = new Vod();
+            vod.setVodId(info.optString("vod_id", id));
+            vod.setVodName(info.optString("vod_name"));
+            vod.setTypeName("");
+            vod.setVodPic(fixPic(info.optString("vod_pic")));
+            vod.setVodRemarks(info.optString("vod_remarks"));
+            vod.setVodYear(info.optString("vod_year"));
+            vod.setVodArea(info.optString("vod_area"));
+            vod.setVodActor(info.optString("vod_actor"));
+            vod.setVodDirector(info.optString("vod_director"));
+            vod.setVodContent(strip(info.optString("vod_blurb")));
+
+            List<String> froms = new ArrayList<>();
+            List<String> urls = new ArrayList<>();
+            JSONArray lines = info.optJSONArray("vod_url_with_player");
+            if (lines != null) {
+                // 能直接解析出 m3u8 的线路（/vr2.php、/resolve_play_url.php）排前面
+                List<JSONObject> good = new ArrayList<>();
+                List<JSONObject> other = new ArrayList<>();
+                for (int i = 0; i < lines.length(); i++) {
+                    JSONObject ln = lines.optJSONObject(i);
+                    if (ln == null) continue;
+                    String parseApi = ln.optString("parse_api");
+                    if (parseApi.isEmpty()) continue;
+                    if (parseApi.contains("/vr2.php") || parseApi.contains("resolve_play_url.php")) good.add(ln);
+                    else other.add(ln);
+                }
+                List<JSONObject> ordered = new ArrayList<>();
+                ordered.addAll(good);
+                ordered.addAll(other);
+                int idx = 0;
+                for (JSONObject ln : ordered) {
+                    idx++;
+                    String parseApi = ln.optString("parse_api");
+                    String eps = episodesOf(ln.optString("url"), parseApi);
+                    if (eps.isEmpty()) continue;
+                    String name = ln.optString("name", "线路" + idx);
+                    if (other.contains(ln)) name = name + "(备用)";
+                    froms.add(name);
+                    urls.add(eps);
+                }
+            }
+            if (!froms.isEmpty()) {
+                vod.setVodPlayFrom(join("$$$", froms));
+                vod.setVodPlayUrl(join("$$$", urls));
+            }
+            List<Vod> list = new ArrayList<>();
+            list.add(vod);
+            return Result.string(list);
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou detailContent: " + e);
+            return "";
+        }
+    }
+
+    /** "1080P$tgvr2-xxx-tg#第二集$tgvr2-yyy-tg" → "1080P$<parseApi>|<token>#第二集$..." */
+    private String episodesOf(String raw, String parseApi) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String one : raw.split("#")) {
+            if (one.trim().isEmpty()) continue;
+            String label, token;
+            int idx = one.indexOf('$');
+            if (idx > 0) {
+                label = one.substring(0, idx);
+                token = one.substring(idx + 1);
+            } else {
+                label = "正片";
+                token = one;
+            }
+            if (token.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('#');
+            sb.append(label).append('$').append(parseApi).append('|').append(token);
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public String playerContent(String flag, String id, List<String> vipFlags) {
+        try {
+            int p = id.lastIndexOf('|');
+            if (p <= 0) return "";
+            String parseApi = id.substring(0, p);
+            String token = id.substring(p + 1);
+            String url = parseApi + URLEncoder.encode(token, "UTF-8");
+            String body = OkHttp.string(url, resolveHeaders());
+            if (body == null) return "";
+            JSONObject json = new JSONObject(body.trim());
+            String play = json.optString("url");
+            if (play.isEmpty()) {
+                SpiderDebug.log("Tgou 解析失败 " + flag + " -> " + body.substring(0, Math.min(120, body.length())));
+                return "";
+            }
+            JSONObject ret = new JSONObject();
+            ret.put("parse", 0);
+            ret.put("jx", 0);
+            ret.put("url", play);
+            JSONObject header = new JSONObject();
+            header.put("User-Agent", "tegou/1.0");
+            header.put("Referer", "https://tegouys.com");
+            ret.put("header", header);
+            return ret.toString();
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou playerContent: " + e);
+            return "";
+        }
+    }
+
+    private Map<String, String> resolveHeaders() {
         Map<String, String> h = new LinkedHashMap<>();
         h.put("user-agent", "tegou/1.0");
         h.put("referer", "https://tegouys.com");
         return h;
     }
 
-    /** token -> 真实 m3u8（/vr2.php 明文，无需鉴权） */
-    private static String resolve(String token) {
-        if (token == null || token.trim().isEmpty()) return "";
-        List<String[]> pool = new ArrayList<>();
-        pool.add(new String[]{resHost, String.valueOf(resPort)});
-        for (String[] n : RESOLVE_NODES) pool.add(n);
-        for (String[] node : pool) {
-            try {
-                String q = URLEncoder.encode(token.trim(), "UTF-8");
-                String body = OkHttp.string("http://" + node[0] + ":" + node[1] + "/vr2.php?url=" + q, resolveHeaders());
-                JSONObject o = parse(body);
-                if (o == null) continue;
-                String url = o.optString("url", "");
-                if (url.startsWith("http")) {
-                    if (!node[0].equals(resHost) || parseInt(node[1], resPort) != resPort) {
-                        resHost = node[0];
-                        resPort = parseInt(node[1], resPort);
-                    }
-                    return url;
-                }
-            } catch (Throwable e) {
-                SpiderDebug.log("Tgou resolve fail " + node[0] + ":" + node[1] + " " + e);
-            }
-        }
-        return "";
-    }
+    /* ======================= 搜索（服务端无接口，本地检索） ======================= */
 
-    /* ======================= 索引加载 ======================= */
-
-    private static void loadIndexFile(String path) {
-        if (path == null || path.isEmpty()) return;
-        String[] candidates = {
-                path,
-                "/sdcard/TV/tegou/token_index.json",
-                "/storage/emulated/0/TV/tegou/token_index.json",
-        };
-        for (String p : candidates) {
-            File f = new File(p);
-            if (!f.exists() || !f.isFile()) continue;
-            BufferedReader br = null;
-            try {
-                br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
-                StringBuilder sb = new StringBuilder();
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line);
-                JSONObject o = parse(sb.toString());
-                if (o == null) continue;
-                Iterator<String> keys = o.keys();
-                int add = 0;
-                while (keys.hasNext()) {
-                    String k = keys.next();
-                    String v = o.optString(k, "");
-                    if (!k.isEmpty() && v.startsWith("tgvr")) {
-                        INDEX.put(k, v);
-                        add++;
-                    }
-                }
-                SpiderDebug.log("Tgou 索引合并 " + p + " +" + add + " 共 " + INDEX.size());
-            } catch (Throwable e) {
-                SpiderDebug.log("Tgou 读索引失败 " + p + " " + e);
-            } finally {
-                try {
-                    if (br != null) br.close();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-    }
-
-    /* ======================= 小工具 ======================= */
-
-    private static JSONObject parse(String s) {
-        if (s == null) return null;
-        String t = s.trim();
-        if (t.isEmpty() || !(t.startsWith("{") || t.startsWith("["))) return null;
+    @Override
+    public String searchContent(String key, boolean quick) {
         try {
-            return new JSONObject(t);
-        } catch (Throwable e) {
-            return null;
+            String kw = key == null ? "" : key.trim().toLowerCase();
+            if (kw.isEmpty()) return Result.string(new ArrayList<Vod>());
+            List<Vod> out = new ArrayList<>();
+            Map<String, Boolean> seen = new HashMap<>();
+
+            // 1) 首页 + 榜单（3 个请求，覆盖热门与最新）
+            collectSearch(out, seen, kw, get("/tgapp.php/v6/index_video"), 2);
+            collectSearch(out, seen, kw, get("/tgapp.php/v6/rank_video_list?id=1"), 1);
+            collectSearch(out, seen, kw, get("/tgapp.php/v6/rank_video_list?id=2"), 1);
+
+            // 2) 分类翻页（服务端没有搜索接口，只能本地扫）
+            String[] tids = quick ? new String[]{"1", "2"} : new String[]{"1", "2", "3", "4", "5", "6"};
+            int pages = quick ? 1 : 3;
+            for (String tid : tids) {
+                for (int pg = 1; pg <= pages; pg++) {
+                    JSONObject json = get("/tgapp.php/v6/video?tid=" + tid + "&pg=" + pg + "&order=time");
+                    if (json == null) break;
+                    JSONArray arr = json.optJSONArray("data");
+                    if (arr == null || arr.length() == 0) break;
+                    collectSearch(out, seen, kw, json, 0);
+                    if (out.size() >= 60) break;
+                }
+                if (out.size() >= 60) break;
+            }
+            return Result.string(out);
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou searchContent: " + e);
+            return "";
         }
+    }
+
+    /** mode: 1=直接数组，2=首页区块(vlist)，0=视频列表(data) */
+    private void collectSearch(List<Vod> out, Map<String, Boolean> seen, String kw, JSONObject json, int mode) {
+        if (json == null || out.size() >= 60) return;
+        try {
+            if (mode == 1) {
+                collectItems(out, seen, kw, json.optJSONArray("data"));
+            } else if (mode == 2) {
+                JSONArray blocks = json.optJSONArray("data");
+                if (blocks == null) return;
+                for (int i = 0; i < blocks.length(); i++) {
+                    JSONObject blk = blocks.optJSONObject(i);
+                    if (blk != null) collectItems(out, seen, kw, blk.optJSONArray("vlist"));
+                }
+            } else {
+                collectItems(out, seen, kw, json.optJSONArray("data"));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void collectItems(List<Vod> out, Map<String, Boolean> seen, String kw, JSONArray arr) {
+        if (arr == null) return;
+        for (int i = 0; i < arr.length() && out.size() < 60; i++) {
+            JSONObject it = arr.optJSONObject(i);
+            if (it == null) continue;
+            String vid = it.optString("vod_id");
+            String vname = it.optString("vod_name");
+            if (vid.isEmpty() || vname.isEmpty()) continue;
+            if (!vname.toLowerCase().contains(kw)) continue;
+            if (seen.put(vid, true) != null) continue;
+            Vod v = vodOf(it);
+            if (v != null) out.add(v);
+        }
+    }
+
+    @Override
+    public String searchContent(String key, boolean quick, String pg) {
+        return searchContent(key, quick);
+    }
+
+    @Override
+    public boolean isVideoFormat(String url) {
+        return url != null && (url.contains(".m3u8") || url.contains(".mp4"));
+    }
+
+    @Override
+    public boolean manualVideoCheck() {
+        return false;
+    }
+
+    /* ======================= 工具 ======================= */
+
+    private Vod vodOf(JSONObject it) {
+        if (it == null) return null;
+        String id = it.optString("vod_id");
+        String name = it.optString("vod_name");
+        if (id.isEmpty() || name.isEmpty()) return null;
+        Vod v = new Vod();
+        v.setVodId(id);
+        v.setVodName(name);
+        v.setTypeName("");
+        v.setVodPic(fixPic(it.optString("vod_pic")));
+        v.setVodRemarks(it.optString("vod_remarks"));
+        v.setVodYear(it.optString("vod_year"));
+        return v;
+    }
+
+    private String fixPic(String pic) {
+        if (pic == null || pic.isEmpty()) return "";
+        // 百度图床链接形如 ...&src=xxx，取 src 后的真实地址更稳定
+        int i = pic.indexOf("src=");
+        if (pic.contains("baidu.com") && i > 0) return "https://" + pic.substring(i + 4);
+        return pic;
+    }
+
+    private String strip(String html) {
+        if (html == null) return "";
+        return html.replaceAll("<[^>]+>", "").replace("&nbsp;", " ").trim();
+    }
+
+    private static String join(String sep, List<String> arr) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.size(); i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(arr.get(i));
+        }
+        return sb.toString();
     }
 
     private static int parseInt(String s, int def) {
@@ -293,335 +547,34 @@ public class TeGou extends Spider {
         }
     }
 
-    /* ======================= 数据整形 ======================= */
+    /** 轻量 base64（url-safe 与标准都兼容，容错缺省 padding） */
+    static class Util {
 
-    private static Vod toVod(JSONObject src) {
-        if (src == null) return null;
-        String id = src.optString("vod_id", "");
-        if (id.isEmpty() || "0".equals(id)) return null;
-        String remark = src.optString("vod_remarks", "");
-        if (remark.isEmpty()) remark = src.optString("vod_time_add", "");
-        Vod vod = new Vod(id, src.optString("vod_name", ""), src.optString("vod_pic", ""), remark);
-        String year = src.optString("vod_year", "");
-        if (!year.isEmpty()) vod.setVodYear(year);
-        String area = src.optString("vod_area", "");
-        if (!area.isEmpty()) vod.setVodArea(area);
-        String actor = src.optString("vod_actor", "");
-        if (!actor.isEmpty()) vod.setVodActor(actor);
-        String director = src.optString("vod_director", "");
-        if (!director.isEmpty()) vod.setVodDirector(director);
-        String blurb = src.optString("vod_blurb", "");
-        if (!blurb.isEmpty()) vod.setVodContent(blurb);
-        CACHE.put(id, src);
-        return vod;
-    }
+        private static final String STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        private static final String URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-    private static int addAll(List<Vod> out, JSONArray items) {
-        if (items == null) return 0;
-        int n = 0;
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject it = items.optJSONObject(i);
-            if (it == null) continue;
-            Vod v = toVod(it);
-            if (v != null) {
-                out.add(v);
-                n++;
+        static byte[] b64d(String s) {
+            StringBuilder sb = new StringBuilder();
+            for (char c : s.toCharArray()) {
+                if (c == '-' || c == '_') sb.append(STD.charAt(URL.indexOf(c)));
+                else if (c != '\n' && c != '\r' && c != ' ') sb.append(c);
             }
-        }
-        return n;
-    }
-
-    private static List<Vod> homeList() {
-        List<Vod> out = new ArrayList<>();
-        JSONObject cfg = api("/tgapp.php/v6/index_video");
-        if (cfg != null) {
-            JSONArray blocks = cfg.optJSONArray("data");
-            for (int i = 0; blocks != null && i < blocks.length(); i++) {
-                JSONObject b = blocks.optJSONObject(i);
-                if (b != null) addAll(out, b.optJSONArray("vlist"));
-            }
-        }
-        JSONObject rank = api("/tgapp.php/v6/rank_video_list?id=1");
-        if (rank != null) addAll(out, rank.optJSONArray("data"));
-        return out;
-    }
-
-    /** 首页原始条目（搜索要在没有 getter 的 Vod 上按名字过滤，只能走原始 JSON） */
-    private static List<JSONObject> homeItems() {
-        List<JSONObject> out = new ArrayList<>();
-        JSONObject cfg = api("/tgapp.php/v6/index_video");
-        if (cfg != null) {
-            JSONArray blocks = cfg.optJSONArray("data");
-            for (int i = 0; blocks != null && i < blocks.length(); i++) {
-                JSONObject b = blocks.optJSONObject(i);
-                if (b == null) continue;
-                JSONArray vl = b.optJSONArray("vlist");
-                for (int j = 0; vl != null && j < vl.length(); j++) {
-                    JSONObject it = vl.optJSONObject(j);
-                    if (it != null && !it.optString("vod_id", "").isEmpty()) out.add(it);
+            while (sb.length() % 4 != 0) sb.append('=');
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            int buf = 0, bits = 0;
+            for (int i = 0; i < sb.length(); i++) {
+                char c = sb.charAt(i);
+                if (c == '=') break;
+                int v = STD.indexOf(c);
+                if (v < 0) continue;
+                buf = (buf << 6) | v;
+                bits += 6;
+                if (bits >= 8) {
+                    bits -= 8;
+                    out.write((buf >> bits) & 0xFF);
                 }
             }
+            return out.toByteArray();
         }
-        JSONObject rank = api("/tgapp.php/v6/rank_video_list?id=1");
-        if (rank != null && rank.optJSONArray("data") != null) {
-            JSONArray arr = rank.optJSONArray("data");
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject it = arr.optJSONObject(i);
-                if (it != null && !it.optString("vod_id", "").isEmpty()) out.add(it);
-            }
-        }
-        return out;
-    }
-
-    /* ======================= 首页 / 分类 ======================= */
-
-    @Override
-    public String homeContent(boolean filter) {
-        try {
-            List<Class> classes = new ArrayList<>();
-            JSONObject filters = new JSONObject();
-            JSONObject nav = api("/tgapp.php/v6/nav");
-            if (nav != null && nav.optJSONArray("data") != null) {
-                JSONArray data = nav.optJSONArray("data");
-                for (int i = 0; i < data.length(); i++) {
-                    JSONObject one = data.optJSONObject(i);
-                    if (one == null) continue;
-                    String tid = one.optString("type_id", "");
-                    classes.add(new Class(tid, one.optString("type_name", "")));
-                    JSONArray fv = filtersOf(one.optJSONObject("type_extend"));
-                    if (fv.length() > 0) filters.put(tid, fv);
-                }
-            }
-            JSONObject rank = api("/tgapp.php/v6/rank_list");
-            if (rank != null && rank.optJSONArray("data") != null) {
-                JSONArray arr = rank.optJSONArray("data");
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject r = arr.optJSONObject(i);
-                    if (r == null) continue;
-                    classes.add(new Class("rank:" + r.optString("id", "1"), r.optString("name", "排行榜")));
-                }
-            }
-            List<Vod> list = homeList();
-            if (!filter || filters.length() == 0) return Result.string(classes, list);
-            return Result.string(classes, list, filters);
-        } catch (Throwable e) {
-            SpiderDebug.log("Tgou homeContent fail " + e);
-            return Result.string(new ArrayList<Class>(), new ArrayList<Vod>());
-        }
-    }
-
-    @Override
-    public String homeVideoContent() {
-        try {
-            return Result.string(homeList());
-        } catch (Throwable e) {
-            return Result.string(new ArrayList<Vod>());
-        }
-    }
-
-    /** nav 的 type_extend -> 框架要的 filters JSON（key=type_id，value=[{key,name,value:[{n,v}]}]） */
-    private static JSONArray filtersOf(JSONObject ext) throws Exception {
-        JSONArray out = new JSONArray();
-        if (ext == null) return out;
-        String[][] keys = {
-                {"class", "类型"},
-                {"area", "地区"},
-                {"year", "年份"},
-                {"lang", "语言"},
-        };
-        for (String[] kv : keys) {
-            String csv = ext.optString(kv[0], "");
-            if (csv.isEmpty()) continue;
-            JSONObject f = new JSONObject();
-            f.put("key", kv[0]);
-            f.put("name", kv[1]);
-            JSONArray vs = new JSONArray();
-            JSONObject all = new JSONObject();
-            all.put("n", "全部");
-            all.put("v", "");
-            vs.put(all);
-            for (String s : csv.split(",")) {
-                String t = s.trim();
-                if (t.isEmpty()) continue;
-                JSONObject v = new JSONObject();
-                v.put("n", t);
-                v.put("v", t);
-                vs.put(v);
-            }
-            f.put("value", vs);
-            out.put(f);
-        }
-        return out;
-    }
-
-    /** 全量候选池：首页区块 + 三个榜单（都带 type_id），按 vod_id 去重 */
-    private static List<JSONObject> poolItems() {
-        List<JSONObject> out = new ArrayList<>();
-        Map<String, Boolean> seen = new HashMap<>();
-        JSONObject cfg = api("/tgapp.php/v6/index_video");
-        if (cfg != null) {
-            JSONArray blocks = cfg.optJSONArray("data");
-            for (int i = 0; blocks != null && i < blocks.length(); i++) {
-                JSONObject b = blocks.optJSONObject(i);
-                if (b == null) continue;
-                JSONArray vl = b.optJSONArray("vlist");
-                for (int j = 0; vl != null && j < vl.length(); j++) {
-                    JSONObject it = vl.optJSONObject(j);
-                    if (it == null) continue;
-                    String id = it.optString("vod_id", "");
-                    if (id.isEmpty() || seen.containsKey(id)) continue;
-                    seen.put(id, true);
-                    out.add(it);
-                }
-            }
-        }
-        for (String rid : new String[]{"1", "2", "9"}) {
-            JSONObject d = api("/tgapp.php/v6/rank_video_list?id=" + rid);
-            if (d == null) continue;
-            JSONArray arr = d.optJSONArray("data");
-            for (int i = 0; arr != null && i < arr.length(); i++) {
-                JSONObject it = arr.optJSONObject(i);
-                if (it == null) continue;
-                String id = it.optString("vod_id", "");
-                if (id.isEmpty() || seen.containsKey(id)) continue;
-                seen.put(id, true);
-                out.add(it);
-            }
-        }
-        return out;
-    }
-
-    private static final int PAGE_SIZE = 40;
-
-    @Override
-    public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) {
-        List<Vod> out = new ArrayList<>();
-        try {
-            int page = parseInt(pg, 1);
-            if (page <= 0) page = 1;
-            if (tid != null && tid.startsWith("rank:")) {
-                JSONObject d = api("/tgapp.php/v6/rank_video_list?id=" + tid.substring(5));
-                if (d != null) {
-                    JSONArray arr = d.optJSONArray("data");
-                    int from = (page - 1) * PAGE_SIZE;
-                    int to = Math.min(arr == null ? 0 : arr.length(), from + PAGE_SIZE);
-                    for (int i = from; arr != null && i < to; i++) {
-                        Vod v = toVod(arr.optJSONObject(i));
-                        if (v != null) out.add(v);
-                    }
-                    return Result.string(page, page >= 6 ? page : page + 1, PAGE_SIZE, arr == null ? 0 : arr.length(), out);
-                }
-            } else {
-                // 分类分页接口 /v6/video 是 hybrid-v1 加密（Java 解不开），
-                // 改用「首页+榜单」池子里同样 type_id 的条目，按页本地切片：
-                // 不同分类拿到的内容不同，且能真的翻页。
-                List<JSONObject> pool = new ArrayList<>();
-                for (JSONObject it : poolItems()) {
-                    if (tid != null && tid.equals(it.optString("type_id", ""))) pool.add(it);
-                }
-                int from = (page - 1) * PAGE_SIZE;
-                int to = Math.min(pool.size(), from + PAGE_SIZE);
-                for (int i = from; i < to; i++) {
-                    Vod v = toVod(pool.get(i));
-                    if (v != null) out.add(v);
-                }
-                return Result.string(page, page >= 6 ? page : page + 1, PAGE_SIZE, pool.size(), out);
-            }
-            return Result.string(1, 1, PAGE_SIZE, out.size(), out);
-        } catch (Throwable e) {
-            SpiderDebug.log("Tgou categoryContent fail " + e);
-            return Result.string(1, 1, PAGE_SIZE, 0, new ArrayList<Vod>());
-        }
-    }
-
-    /* ======================= 详情 / 播放 ======================= */
-
-    @Override
-    public String detailContent(List<String> ids) {
-        String id = (ids == null || ids.isEmpty()) ? "" : ids.get(0);
-        try {
-            JSONObject cached = CACHE.get(id);
-            Vod vod = cached == null ? new Vod(id, "特狗 " + id, "", "") : toVod(cached);
-            if (vod == null) vod = new Vod(id, "特狗 " + id, "", "");
-            String play = resolve(INDEX.get(id));
-            if (!play.isEmpty()) {
-                vod.setVodPlayFrom("特狗");
-                vod.setVodPlayUrl("正片$" + play);
-            } else {
-                String content = cached == null ? "" : cached.optString("vod_blurb", "");
-                vod.setVodPlayFrom("");
-                vod.setVodPlayUrl("");
-                vod.setVodContent(content + (content.isEmpty() ? "" : "\n")
-                        + "[提示] 该片还没有 token，暂时给不出播放地址。用手机上的特狗点开它、点一次播放，"
-                        + "再跑 frida_tools/mint_daemon.py 就会写进 token_index.json，本爬虫下次启动自动读取。");
-            }
-            List<Vod> list = new ArrayList<>();
-            list.add(vod);
-            return Result.string(list);
-        } catch (Throwable e) {
-            SpiderDebug.log("Tgou detailContent fail " + e);
-            return Result.string(new ArrayList<Vod>());
-        }
-    }
-
-    @Override
-    public String playerContent(String flag, String id, List<String> vipFlags) {
-        try {
-            JSONObject ret = new JSONObject();
-            ret.put("parse", 0);
-            ret.put("jx", 0);
-            ret.put("url", id);
-            JSONObject header = new JSONObject();
-            header.put("User-Agent", "tegou/1.0");
-            header.put("Referer", "https://tegouys.com");
-            ret.put("header", header);
-            return ret.toString();
-        } catch (Throwable e) {
-            return "";
-        }
-    }
-
-    /* ======================= 搜索 ======================= */
-
-    @Override
-    public String searchContent(String key, boolean quick) {
-        List<Vod> out = new ArrayList<>();
-        try {
-            String k = key == null ? "" : key.trim();
-            if (!k.isEmpty()) {
-                for (JSONObject it : homeItems()) {
-                    String name = it.optString("vod_name", "");
-                    if (name.contains(k)) {
-                        Vod v = toVod(it);
-                        if (v != null) out.add(v);
-                    }
-                }
-            }
-            // 服务端 v6/search 没实现（返回 skeleton），本地匹配不到就退热搜
-            if (out.isEmpty() && !k.isEmpty()) {
-                JSONObject hot = api("/tgapp.php/v6/search_hot");
-                if (hot != null && hot.optJSONObject("data") != null) {
-                    String keys = hot.optJSONObject("data").optString("keys", "");
-                    if (keys.contains(k)) out = homeList();
-                }
-            }
-            return Result.string(out);
-        } catch (Throwable e) {
-            SpiderDebug.log("Tgou searchContent fail " + e);
-            return Result.string(new ArrayList<Vod>());
-        }
-    }
-
-    /* ======================= 框架钩子 ======================= */
-
-    @Override
-    public boolean isVideoFormat(String url) {
-        if (url == null) return false;
-        return url.contains(".m3u8") || Util.isVideoFormat(url);
-    }
-
-    @Override
-    public boolean manualVideoCheck() {
-        return false;
     }
 }
