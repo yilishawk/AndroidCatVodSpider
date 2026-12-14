@@ -336,7 +336,6 @@ public class TeGou extends Spider {
                     String eps = episodesOf(ln.optString("url"), parseApi);
                     if (eps.isEmpty()) continue;
                     String name = ln.optString("name", "线路" + idx);
-                    if (other.contains(ln)) name = name + "(备用)";
                     froms.add(name);
                     urls.add(eps);
                 }
@@ -381,13 +380,14 @@ public class TeGou extends Spider {
         try {
             int p = id.lastIndexOf('|');
             if (p <= 0) return "";
-            String parseApi = id.substring(0, p);
+            String head = id.substring(0, p);          // 形如 "集数名$http://...?url="
+            int d = head.lastIndexOf('$');
+            String parseApi = d >= 0 ? head.substring(d + 1) : head;
             String token = id.substring(p + 1);
             String url = parseApi + URLEncoder.encode(token, "UTF-8");
             String body = OkHttp.string(url, resolveHeaders());
             if (body == null) return "";
-            JSONObject json = new JSONObject(body.trim());
-            String play = json.optString("url");
+            String play = resolvedUrl(body);
             if (play.isEmpty()) {
                 SpiderDebug.log("Tgou 解析失败 " + flag + " -> " + body.substring(0, Math.min(120, body.length())));
                 return "";
@@ -397,13 +397,61 @@ public class TeGou extends Spider {
             ret.put("jx", 0);
             ret.put("url", play);
             JSONObject header = new JSONObject();
-            header.put("User-Agent", "tegou/1.0");
-            header.put("Referer", "https://tegouys.com");
+            String lp = play.toLowerCase();
+            if (lp.contains("douyinvod") || lp.contains("douyin") || lp.endsWith(".mp4")) {
+                // 抖音/BBA 线路的 mp4 有防盗链，必须带抖音 Referer
+                header.put("User-Agent", "Mozilla/5.0 (Linux; Android 12)");
+                header.put("Referer", "https://www.douyin.com/");
+            } else {
+                header.put("User-Agent", "tegou/1.0");
+                header.put("Referer", "https://tegouys.com");
+            }
             ret.put("header", header);
             return ret.toString();
         } catch (Exception e) {
             SpiderDebug.log("Tgou playerContent: " + e);
             return "";
+        }
+    }
+
+    /**
+     * 解析 parse_api 的返回：
+     *   · 明文 JSON：{"url":"...m3u8"} / {"code":200,"url":"..."}（9X 线路）
+     *   · RSA 密文：base64 文本，按 128 字节分块用内置私钥 RSA/PKCS1v15 解密后拼接（qsvip/BBA/bf/lz）
+     * 服务端响应头 X-XHT-Response-Crypto: rsa-pkcs1-v1_5 时就是后者（gzip 已由 OkHttp 透明解压）。
+     */
+    private String resolvedUrl(String body) {
+        if (body == null) return "";
+        String t = body.trim();
+        if (t.isEmpty()) return "";
+        try {
+            if (t.charAt(0) == '{') {
+                return new JSONObject(t).optString("url", "");
+            }
+            byte[] ct = decodeB64(t);
+            if (ct == null || ct.length == 0) return "";
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            synchronized (this) {
+                for (int i = 0; i + 128 <= ct.length; i += 128) {
+                    byte[] blk = new byte[128];
+                    System.arraycopy(ct, i, blk, 0, 128);
+                    bos.write(rsaDec.doFinal(blk));
+                }
+            }
+            String js = new String(bos.toByteArray(), "UTF-8").trim();
+            if (js.startsWith("{")) return new JSONObject(js).optString("url", "");
+            return js;
+        } catch (Exception e) {
+            SpiderDebug.log("Tgou resolvedUrl: " + e);
+            return "";
+        }
+    }
+
+    private static byte[] decodeB64(String t) {
+        try {
+            return android.util.Base64.decode(t, android.util.Base64.DEFAULT);
+        } catch (Throwable e) {
+            return null;
         }
     }
 
