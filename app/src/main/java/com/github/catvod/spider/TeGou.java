@@ -45,7 +45,7 @@ import javax.crypto.spec.GCMParameterSpec;
  * 站点配置 extend（可空）：
  *   "154.49.157.141:520|202.189.11.25:520"   主节点|备用节点
  */
-public class Tgou extends Spider {
+public class TeGou extends Spider {
 
     private static final String[] NODES = {
             "154.49.157.141:520",
