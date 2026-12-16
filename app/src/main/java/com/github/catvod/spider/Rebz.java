@@ -85,6 +85,11 @@ public class Rebz extends Spider {
     private static final String OS_VER = "12";
 
     private static final String KEY_FILE = "/sdcard/TV/rebz/keys.json";
+    private static final String CACHE_DIR = "/sdcard/TV/rebz";
+    /** 内置分类兜底：接口不可用时至少让 TVBox 显示出分类（type_id 取自实测） */
+    private static final String[][] STATIC_CLASSES = {
+            {"1", "电影"}, {"2", "电视剧"}, {"3", "综艺"}, {"4", "动漫"}, {"20", "纪录片"}
+    };
 
     /** 内置密钥（可留空，运行时从 keys.json 热加载） */
     private static final String BUILTIN_AES = "";
@@ -302,22 +307,101 @@ public class Rebz extends Spider {
                         }
                         if (fl.length() > 0) filters.put(id, fl);
                     }
+                    // 实测 /api/categories 返回的是 filters:{areas:[],classes:[],years:[]}
+                    if (!filters.has(id)) {
+                        JSONObject ff = c.optJSONObject("filters");
+                        if (ff != null) {
+                            JSONArray fl = new JSONArray();
+                            java.util.Iterator<String> kit = ff.keys();
+                            while (kit.hasNext()) {
+                                String key = kit.next();
+                                JSONArray vals = ff.optJSONArray(key);
+                                if (vals == null || vals.length() == 0) continue;
+                                JSONArray vv = new JSONArray();
+                                JSONObject all = new JSONObject();
+                                all.put("n", "全部");
+                                all.put("v", "");
+                                vv.put(all);
+                                for (int vi = 0; vi < vals.length(); vi++) {
+                                    String pv = vals.optString(vi, "");
+                                    if (pv.length() == 0) continue;
+                                    JSONObject v = new JSONObject();
+                                    v.put("n", pv);
+                                    v.put("v", pv);
+                                    vv.put(v);
+                                }
+                                if (vv.length() <= 1) continue;
+                                JSONObject f1 = new JSONObject();
+                                f1.put("key", key);
+                                f1.put("name", keyName(key));
+                                f1.put("value", vv);
+                                fl.put(f1);
+                            }
+                            if (fl.length() > 0) filters.put(id, fl);
+                        }
+                    }
                 }
             }
             JSONArray list = new JSONArray();
             JSONObject home = call("/api/videos?page=1&page_size=12&sort=new");
             JSONArray arr = home != null ? home.optJSONArray("data") : null;
-            if (arr != null) {
-                for (int i = 0; i < arr.length(); i++) list.put(vodOf(arr.optJSONObject(i)));
+            if (arr == null || arr.length() == 0) {
+                // /api/videos 常不可用，改用首个分类的第一页做首页推荐
+                JSONObject c1 = call("GET", "/api/category", "type=1&page=1&limit=12", "");
+                if (c1 != null) {
+                    JSONObject dd = c1.optJSONObject("data");
+                    if (dd != null) arr = dd.optJSONArray("list");
+                }
             }
+            if (arr != null) {
+                for (int i = 0; i < arr.length() && i < 24; i++) list.put(vodOf(arr.optJSONObject(i)));
+            }
+            // 分类兜底：接口不可用（密钥过期/网络异常）时用缓存或内置分类，避免 TVBox 一片空白
+            if (cls.length() == 0) {
+                String cached = cacheRead("home.json");
+                if (cached != null) {
+                    SpiderDebug.log("Rebz: 接口不可用，使用缓存分类");
+                    try {
+                        JSONObject co = new JSONObject(cached);
+                        if (co.optJSONArray("class") != null && co.optJSONArray("class").length() > 0) return cached;
+                    } catch (Exception ignored) {
+                    }
+                }
+                for (String[] kv : STATIC_CLASSES) {
+                    JSONObject one = new JSONObject();
+                    one.put("type_id", kv[0]);
+                    one.put("type_name", kv[1]);
+                    cls.put(one);
+                }
+                SpiderDebug.log("Rebz: 使用内置分类兜底（密钥可能已过期，请更新 keys.json）");
+            }
+
             JSONObject out = new JSONObject();
             out.put("class", cls);
             out.put("filters", filters);
             out.put("list", list);
-            return out.toString();
+            String outStr = out.toString();
+            if (cls.length() > 0 && !"".equals(outStr)) cacheWrite("home.json", outStr);
+            return outStr;
         } catch (Exception e) {
             SpiderDebug.log("Rebz homeContent: " + e);
-            return "";
+            // 异常也不要返回空，给 TVBox 一个可用的分类骨架
+            try {
+                JSONObject out = new JSONObject();
+                JSONArray cls = new JSONArray();
+                for (String[] kv : STATIC_CLASSES) {
+                    JSONObject one = new JSONObject();
+                    one.put("type_id", kv[0]);
+                    one.put("type_name", kv[1]);
+                    cls.put(one);
+                }
+                out.put("class", cls);
+                out.put("filters", new JSONObject());
+                out.put("list", new JSONArray());
+                return out.toString();
+            } catch (Exception ignored) {
+                return "";
+            }
         }
     }
 
@@ -373,7 +457,18 @@ public class Rebz extends Spider {
             out.put("limit", 20);
             out.put("total", 9999);
             out.put("list", list);
-            return out.toString();
+            String outStr = out.toString();
+            String cname = "cat_" + tid + "_" + page + ".json";
+            if (list.length() > 0) {
+                cacheWrite(cname, outStr);
+            } else {
+                String cached = cacheRead(cname);
+                if (cached != null && cached.length() > 0) {
+                    SpiderDebug.log("Rebz: 分类接口不可用，使用缓存 " + cname);
+                    return cached;
+                }
+            }
+            return outStr;
         } catch (Exception e) {
             SpiderDebug.log("Rebz categoryContent: " + e);
             return "";
@@ -603,6 +698,35 @@ public class Rebz extends Spider {
         try {
             if (s.length() == 64 && s.matches("[0-9a-fA-F]{64}")) return hexToBytes(s);
             return java.util.Base64.getDecoder().decode(s);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /* ===================== 本地缓存（网络/密钥不可用时兜底） ===================== */
+
+    private static void cacheWrite(String name, String data) {
+        try {
+            File dir = new File(CACHE_DIR);
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, name);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
+            fo.write(data.getBytes(StandardCharsets.UTF_8));
+            fo.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String cacheRead(String name) {
+        try {
+            File f = new File(CACHE_DIR, name);
+            if (!f.exists() || f.length() == 0) return null;
+            byte[] buf = new byte[(int) f.length()];
+            java.io.FileInputStream fi = new java.io.FileInputStream(f);
+            int off = 0, n;
+            while (off < buf.length && (n = fi.read(buf, off, buf.length - off)) > 0) off += n;
+            fi.close();
+            return new String(buf, 0, off, StandardCharsets.UTF_8);
         } catch (Exception e) {
             return null;
         }
