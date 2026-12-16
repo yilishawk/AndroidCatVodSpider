@@ -72,6 +72,8 @@ import javax.crypto.spec.SecretKeySpec;
 public class Rebz extends Spider {
 
     private static final String HOST = "https://www.nox220107.cam";
+    /** 所有业务接口统一投递到这个端点，内层 path 才是真正的接口 */
+    private static final String TUNNEL = "/api/sync/push";
     private static final String PKG = "com.vxhwoi.qij";
     private static final String VER_CODE = "105";
     private static final String VER_NAME = "1.0.5";
@@ -84,12 +86,16 @@ public class Rebz extends Spider {
 
     private static final String KEY_FILE = "/sdcard/TV/rebz/keys.json";
 
-    /** 内置 K（从 keys.json 抓一次后粘到这里即可长期离线使用） */
+    /** 内置密钥（可留空，运行时从 keys.json 热加载） */
     private static final String BUILTIN_AES = "";
+    private static final String BUILTIN_HMAC = "";
     private static final String BUILTIN_DEVICE_ID = "21333126a21f28f9";
 
     private final SecureRandom rnd = new SecureRandom();
+    /** 请求/响应体 AES-256-GCM 密钥 */
     private byte[] aesKey;
+    /** ★ 请求签名用的 HMAC-SHA256 密钥（与 aesKey 是两把不同的密钥，实测确认） */
+    private byte[] hmacKey;
     private String deviceId = BUILTIN_DEVICE_ID;
     private long keyCapturedAt = 0L;
 
@@ -98,8 +104,9 @@ public class Rebz extends Spider {
         super.init(context, extend);
         if (extend != null && extend.trim().length() > 0) {
             String[] arr = extend.split("\\|");
-            if (arr.length >= 1 && arr[0].trim().length() == 64) aesKey = hexToBytes(arr[0].trim());
-            if (arr.length >= 2 && arr[1].trim().length() > 0) deviceId = arr[1].trim();
+            if (arr.length >= 1 && arr[0].trim().length() > 0) aesKey = keyBytes(arr[0].trim());
+            if (arr.length >= 2 && arr[1].trim().length() > 0) hmacKey = keyBytes(arr[1].trim());
+            if (arr.length >= 3 && arr[2].trim().length() > 0) deviceId = arr[2].trim();
         }
         loadKeys();
         SpiderDebug.log("Rebz init key=" + (aesKey == null ? "MISSING" : bytesToHex(aesKey).substring(0, 12) + "..")
@@ -108,7 +115,8 @@ public class Rebz extends Spider {
 
     /** 热加载密钥文件；可随时替换，无需重编 jar */
     private void loadKeys() {
-        if (aesKey == null && BUILTIN_AES.length() == 64) aesKey = hexToBytes(BUILTIN_AES);
+        if (aesKey == null && BUILTIN_AES.length() > 0) aesKey = keyBytes(BUILTIN_AES);
+        if (hmacKey == null && BUILTIN_HMAC.length() > 0) hmacKey = keyBytes(BUILTIN_HMAC);
         File f = new File(KEY_FILE);
         if (!f.exists()) return;
         try {
@@ -119,7 +127,11 @@ public class Rebz extends Spider {
             br.close();
             JSONObject o = new JSONObject(sb.toString());
             String k = o.optString("aes", "");
-            if (k.length() == 64) aesKey = hexToBytes(k);
+            if (k.length() == 0) k = o.optString("req_aes", "");
+            if (k.length() > 0) aesKey = keyBytes(k);
+            String hk = o.optString("hmac", "");
+            if (hk.length() == 0) hk = o.optString("req_hmac", "");
+            if (hk.length() > 0) hmacKey = keyBytes(hk);
             String d = o.optString("device_id", "");
             if (d.length() > 0) deviceId = d;
             keyCapturedAt = o.optLong("captured_at", 0L);
@@ -165,7 +177,7 @@ public class Rebz extends Spider {
         String ts = String.valueOf(System.currentTimeMillis());
         String trace = randomTrace();
         // ★ 已验证：token = HMAC_SHA256(K, bundle + ts + trace)
-        String token = hmacHex(aesKey, bundle + ts + trace);
+        String token = hmacHex(hmacKey, bundle + ts + trace);
 
         JSONObject out = new JSONObject();
         out.put("bundle", bundle);
@@ -188,7 +200,8 @@ public class Rebz extends Spider {
         h.put("x-req-trace", trace);
         h.put("x-req-token", token);
 
-        String url = HOST + path + (query != null && query.length() > 0 ? "?" + query : "");
+        // ★ 实测：App 把所有接口都包进 POST /api/sync/push（内层 path 决定真正的接口）
+        String url = HOST + TUNNEL;
         String resp = OkHttp.post(url, out.toString(), h).getBody();
         return parseResp(resp);
     }
@@ -197,11 +210,22 @@ public class Rebz extends Spider {
         return call("GET", path, "", "");
     }
 
-    /** 解响应：enc: → GCM 解密；data 直接是对象/数组也能处理 */
+    /** 解响应：优先处理顶层 {"bundle":...}（实测形态），兼容 enc: 与明文 */
     private JSONObject parseResp(String resp) {
         if (resp == null || resp.length() == 0) return null;
         try {
             JSONObject o = new JSONObject(resp);
+            String topBundle = o.optString("bundle", "");
+            if (topBundle.length() > 0) {
+                String plain = gcmDecrypt(aesKey, topBundle);
+                if (plain != null && plain.length() > 0) {
+                    JSONObject p = new JSONObject(plain);
+                    if (!p.has("code") || p.optInt("code", -1) == 0) return p;
+                    SpiderDebug.log("Rebz code=" + p.optInt("code") + " msg=" + p.optString("msg")
+                            + (p.optInt("code") == 4003 ? " （K 已过期，请重新采集）" : ""));
+                    return null;
+                }
+            }
             Object data = o.opt("data");
             if (data instanceof JSONObject) {
                 JSONObject d = (JSONObject) data;
@@ -333,10 +357,15 @@ public class Rebz extends Spider {
             }
             JSONObject r = call("GET", "/api/category", q.toString(), "");
             JSONArray list = new JSONArray();
-            Object data = r != null ? r.opt("data") : null;
             JSONArray arr = null;
-            if (data instanceof JSONObject) arr = ((JSONObject) data).optJSONArray("list");
-            else if (data instanceof JSONArray) arr = (JSONArray) data;
+            if (r != null) {
+                JSONObject d = r.optJSONObject("data");
+                if (d != null) arr = d.optJSONArray("list");
+                if (arr == null) {
+                    Object raw = r.opt("data");
+                    if (raw instanceof JSONArray) arr = (JSONArray) raw;
+                }
+            }
             if (arr != null) for (int i = 0; i < arr.length(); i++) list.put(vodOf(arr.optJSONObject(i)));
             JSONObject out = new JSONObject();
             out.put("page", page);
@@ -426,6 +455,25 @@ public class Rebz extends Spider {
                 code = id.substring(0, p);
                 token = id.substring(p + 1);
             }
+            // 去掉集名前缀，形如 "正片$jsm3u8|https://..." → "jsm3u8|https://..."
+            int dol = token.lastIndexOf('$');
+            if (dol >= 0) token = token.substring(dol + 1);
+            int q = token.indexOf('|');
+            if (q > 0) {
+                code = token.substring(0, q);
+                token = token.substring(q + 1);
+            }
+            // 直链线路（jsm3u8 / bfzym3u8 / ffm3u8 …）本身就是可播地址，直接返回
+            String low = token == null ? "" : token.toLowerCase();
+            if (low.startsWith("http") && (low.contains(".m3u8") || low.contains(".mp4"))) {
+                JSONObject ret = new JSONObject();
+                ret.put("parse", 0);
+                ret.put("jx", 0);
+                ret.put("url", token);
+                ret.put("header", playHeader(token));
+                return ret.toString();
+            }
+
             JSONObject body = new JSONObject();
             body.put("source_code", code);
             body.put("url", token);
@@ -435,7 +483,7 @@ public class Rebz extends Spider {
             if (r != null) {
                 JSONObject d = r.optJSONObject("data");
                 if (d != null) {
-                    play = d.optString("url", "");
+                    play = d.optString("parsed_url", d.optString("url", ""));
                     JSONObject hh = d.optJSONObject("headers");
                     if (hh != null) headers = hh.toString();
                 }
@@ -548,6 +596,32 @@ public class Rebz extends Spider {
         c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
         byte[] pt = c.doFinal(raw, 12, raw.length - 12);
         return new String(pt, StandardCharsets.UTF_8);
+    }
+
+    /** 兼容 hex(64) 与 base64(44) 两种写法 */
+    private static byte[] keyBytes(String s) {
+        try {
+            if (s.length() == 64 && s.matches("[0-9a-fA-F]{64}")) return hexToBytes(s);
+            return java.util.Base64.getDecoder().decode(s);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 按线路给播放器 UA / Referer */
+    private static JSONObject playHeader(String url) {
+        JSONObject h = new JSONObject();
+        String u = url == null ? "" : url.toLowerCase();
+        try {
+            if (u.contains("jisuzyv") || u.contains("ffzy") || u.contains("fengbao")) {
+                h.put("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+            } else {
+                h.put("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+            }
+            h.put("Referer", "https://www.rebozj.cc/");
+        } catch (Exception ignored) {
+        }
+        return h;
     }
 
     private static String hmacHex(byte[] key, String msg) throws Exception {
