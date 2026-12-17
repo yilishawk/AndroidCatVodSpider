@@ -5,16 +5,17 @@ import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.net.OkHttp;
-import com.github.catvod.utils.Util;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -27,39 +28,65 @@ public class Wsyzy extends Spider {
     // ==================== 配置区 开始 =======================
     // ========================================================
 
-    private static final String DOUBAN_SITE = "https://frodo.douban.com/api/v2";
-    private static final String DOUBAN_APIKEY = "?apikey=0ac44ae016490db2204ce0a042db2916";
+    // 主接口：负责分类 + 列表 + 详情主线路
+    private static final String MAIN_API = "http://caiji.jjzyapi.com/api.php/provide/vod";
 
+    // 主接口 suggest 搜索（优先使用）
+    private static final String SEARCH_API = "https://caiji.jjzyapi.com/index.php/ajax/suggest.html?mid=1";
+
+    // 副接口列表：要加新源只需在这里追加一行
+    // SearchMode.PROVIDE_VOD     → ?ac=videolist&wd=  （标准苹果CMS采集接口，baseUrl需填完整接口地址，可带 /from/xxx 指定线路）
+    // SearchMode.SUGGEST         → /index.php/ajax/suggest.html?mid=1&wd=  （suggest接口精确匹配id，baseUrl只填根域名；
+    //                                如需指定采集线路，detailPath 传 "/from/xxx"，会拼在详情接口路径后面）
+    // SearchMode.APIJSON_DETAIL  → ?wd=xxx&ac=detail  （搜索详情合一接口，一次请求直接返回匹配详情，baseUrl填完整接口地址）
     private static final ExtraSource[] SOURCES = {
-            new ExtraSource("主源", "http://caiji.jjzyapi.com/api.php/provide/vod", SearchMode.PROVIDE_VOD),
-            new ExtraSource("备芒果", "https://caiji.mgzyapi.com/api.php/provide/vod", SearchMode.PROVIDE_VOD),
-            new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备芒果", "https://caiji.mgzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
+            new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备电影天堂", "https://api.dyttcj.com", SearchMode.SUGGEST, "/from/dyttm3u8"),
-            new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php", SearchMode.PROVIDE_VOD),
-            new ExtraSource("备无尽", "https://api.wujinapi.com/api.php/provide/vod", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php",                    SearchMode.PROVIDE_VOD),
+            new ExtraSource("备无尽", "https://api.wujinapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备红牛", "https://hongniuziyuan.com", SearchMode.PROVIDE_VOD, "/from/hnm3u8"),
+
+            // new ExtraSource("备3", "https://xxx.com/api.php/provide/vod",                       SearchMode.PROVIDE_VOD),
+            // new ExtraSource("备4", "https://yyy.com",                                           SearchMode.SUGGEST),
     };
 
+    // 主接口父分类（无数据），homeContent 里过滤掉
+    private static final Set<String> HIDE_TYPE_IDS = new HashSet<>(Arrays.asList("1", "2", "3", "4"));
+
+    // 首页分类排序：按此列表顺序优先展示，未列出的分类保持原相对顺序排在后面
+    private static final List<String> CLASS_PRIORITY = Arrays.asList("国产剧", "大陆剧");
+
+    // 成人内容关键词：分类名/视频名包含任意一个则屏蔽
     private static final String[] BLOCK_KEYWORDS = {
             "伦理", "三级", "色情", "写真", "热舞", "两性", "擦边",
             "成人", "情色", "福利", "AV", "av", "18+",
     };
 
+    // 云播线路屏蔽开关：true = 只保留直链（m3u8/mp4），false = 全部保留
     private static final boolean BLOCK_CLOUD = true;
-    private static final int EXTRA_TIMEOUT = 4;
+
+    // 副接口每个超时时间（秒）
+    private static final int EXTRA_TIMEOUT = 3;
 
     // ========================================================
     // ==================== 配置区 结束 =======================
     // ========================================================
 
     private enum SearchMode {
-        PROVIDE_VOD, SUGGEST, APIJSON_DETAIL
+        PROVIDE_VOD,
+        SUGGEST,
+        // 特殊接口：wd= + ac=detail 合并成一次请求直接返回匹配详情
+        // （无需先搜索拿id再单独查详情），例如 1080zyku 的 apijson.php
+        APIJSON_DETAIL
     }
 
     private static class ExtraSource {
         final String label;
         final String baseUrl;
         final SearchMode mode;
+        // 可选：仅 SUGGEST 模式下用于指定详情接口的路径后缀，例如 "/from/dyttm3u8"
+        // 用于在 baseUrl + "/api.php/provide/vod" 后面追加，指定采集线路
         final String detailPath;
 
         ExtraSource(String label, String baseUrl, SearchMode mode) {
@@ -74,123 +101,87 @@ public class Wsyzy extends Spider {
         }
     }
 
-    private Map<String, String> getDoubanHeader() {
-        Map<String, String> header = new HashMap<>();
-        header.put("Host", "frodo.douban.com");
-        header.put("Connection", "Keep-Alive");
-        header.put("Referer", "https://servicewechat.com/wx2f9b06c1de1ccfca/84/page-frame.html");
-        header.put("User-Agent", "Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.143 Safari/537.36 MicroMessenger/7.0.9.501 NetType/WIFI MiniProgramEnv/Windows WindowsWechat");
-        return header;
-    }
+    // ========================================================
+    // ==================== Spider 方法 =======================
+    // ========================================================
 
     @Override
     public String homeContent(boolean filter) throws Exception {
+        JSONObject root = new JSONObject(OkHttp.string(MAIN_API + "?ac=list"));
+        JSONArray classArr = root.optJSONArray("class");
+
         List<Class> classes = new ArrayList<>();
-        classes.add(new Class("hot_gaia", "热门电影"));
-        classes.add(new Class("tv_hot", "热播剧集"));
-        classes.add(new Class("show_hot", "热播综艺"));
+        List<String> classNames = new ArrayList<>(); // 与 classes 一一对应，仅用于排序，不依赖 Class 的 getter
+        if (classArr != null) {
+            for (int i = 0; i < classArr.length(); i++) {
+                JSONObject c = classArr.getJSONObject(i);
+                String tid = c.optString("type_id");
+                String name = c.optString("type_name");
+                if (HIDE_TYPE_IDS.contains(tid)) continue;
+                if (isBlocked(name)) continue;
+                classes.add(new Class(tid, name));
+                classNames.add(name);
+            }
+        }
+
+        sortClassesByPriority(classes, classNames);
+
         return Result.get().classes(classes).string();
     }
 
     @Override
     public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) throws Exception {
-        int start = (Integer.parseInt(pg) - 1) * 20;
-        String cateUrl;
-        String itemKey = "items";
+        JSONObject root = new JSONObject(OkHttp.string(MAIN_API + "?ac=videolist&t=" + tid + "&pg=" + pg));
+        JSONArray list = root.optJSONArray("list");
 
-        switch (tid) {
-            case "hot_gaia":
-                cateUrl = DOUBAN_SITE + "/movie/hot_gaia" + DOUBAN_APIKEY + "&sort=recommend&start=" + start + "&count=20";
-                break;
-            case "tv_hot":
-                cateUrl = DOUBAN_SITE + "/subject_collection/tv_hot/items" + DOUBAN_APIKEY + "&start=" + start + "&count=20";
-                itemKey = "subject_collection_items";
-                break;
-            case "show_hot":
-                cateUrl = DOUBAN_SITE + "/subject_collection/show_hot/items" + DOUBAN_APIKEY + "&start=" + start + "&count=20";
-                itemKey = "subject_collection_items";
-                break;
-            default:
-                cateUrl = DOUBAN_SITE + "/movie/hot_gaia" + DOUBAN_APIKEY + "&sort=recommend&start=" + start + "&count=20";
-                break;
+        List<Vod> vods = new ArrayList<>();
+        if (list != null) {
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.getJSONObject(i);
+                if (isBlocked(item.optString("vod_name"))) continue;
+                vods.add(toVod(item));
+            }
         }
 
-        JSONObject object = new JSONObject(OkHttp.string(cateUrl, getDoubanHeader()));
-        JSONArray array = object.optJSONArray(itemKey);
-        if (array == null) array = new JSONArray();
-        List<Vod> list = parseDoubanList(array);
-        int page = Integer.parseInt(pg);
-        return Result.get().vod(list).page(page, Integer.MAX_VALUE, 20, Integer.MAX_VALUE).string();
+        return Result.get()
+                .page(root.optInt("page", 1), root.optInt("pagecount", 1),
+                        root.optInt("limit", 20), root.optInt("total", vods.size()))
+                .vod(vods)
+                .string();
     }
 
     @Override
     public String detailContent(List<String> ids) throws Exception {
-        String rawId = ids.get(0);
-        // 格式: msearch:movie:123  或  msearch:tv:456  或 旧格式 msearch:123
-        String type = "movie";
-        String doubanId = rawId;
-        if (rawId.startsWith("msearch:")) {
-            String rest = rawId.substring(8);
-            String[] parts = rest.split(":", 2);
-            if (parts.length == 2) {
-                type = parts[0];
-                doubanId = parts[1];
-            } else {
-                doubanId = rest;
-            }
-        }
+        JSONObject root = new JSONObject(OkHttp.string(MAIN_API + "?ac=detail&ids=" + ids.get(0)));
+        JSONArray list = root.optJSONArray("list");
+        if (list == null || list.length() == 0) return Result.get().string();
+
+        JSONObject item = list.getJSONObject(0);
+        String title = item.optString("vod_name");
 
         Vod vod = new Vod();
-        vod.setVodId(rawId);
-        String title = "";
+        vod.setVodId(item.optString("vod_id"));
+        vod.setVodName(title);
+        vod.setVodPic(item.optString("vod_pic"));
+        vod.setTypeName(item.optString("type_name"));
+        vod.setVodYear(item.optString("vod_year"));
+        vod.setVodArea(item.optString("vod_area"));
+        vod.setVodDirector(item.optString("vod_director"));
+        vod.setVodActor(item.optString("vod_actor"));
+        vod.setVodRemarks(item.optString("vod_remarks"));
+        vod.setVodContent(item.optString("vod_content"));
 
-        try {
-            String path = ("tv".equals(type) || "show".equals(type)) ? "/tv/" : "/movie/";
-            String detailUrl = DOUBAN_SITE + path + doubanId + DOUBAN_APIKEY;
-            String body = OkHttp.string(detailUrl, getDoubanHeader());
-            JSONObject item = new JSONObject(body);
-
-            // 若 movie 失败再试 tv
-            if (item.has("code") && item.optInt("code") != 0) {
-                path = "/tv/";
-                detailUrl = DOUBAN_SITE + path + doubanId + DOUBAN_APIKEY;
-                body = OkHttp.string(detailUrl, getDoubanHeader());
-                item = new JSONObject(body);
-            }
-
-            title = item.optString("title");
-            vod.setVodName(title);
-            vod.setVodPic(getDoubanPic(item));
-            vod.setTypeName(joinArray(item.optJSONArray("genres")));
-            vod.setVodYear(item.optString("year"));
-            vod.setVodArea(joinArray(item.optJSONArray("countries")));
-            vod.setVodDirector(joinNames(item.optJSONArray("directors")));
-            vod.setVodActor(joinNames(item.optJSONArray("actors")));
-            try {
-                double score = item.getJSONObject("rating").optDouble("value", 0);
-                if (score > 0) vod.setVodRemarks("评分：" + score);
-            } catch (Exception ignore) {}
-            vod.setVodContent(item.optString("intro"));
-        } catch (Exception e) {
-            System.out.println("⚠️ [豆瓣] 详情失败: " + e.getMessage());
-        }
-
-        // 没有标题就无法搜线路
-        if (title == null || title.isEmpty()) {
-            List<Vod> empty = new ArrayList<>();
-            empty.add(vod);
-            return Result.get().vod(empty).string();
-        }
-
+        // 主线路
         List<String> fromList = new ArrayList<>();
         List<String> urlList = new ArrayList<>();
+        splitPlay(item.optString("vod_play_from"), item.optString("vod_play_url"), fromList, urlList, null);
 
+        // 并发查所有副接口
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, SOURCES.length));
         List<Future<List<String[]>>> futures = new ArrayList<>();
-        final String finalTitle = title;
         for (int i = 0; i < SOURCES.length; i++) {
             final int idx = i;
-            futures.add(pool.submit((Callable<List<String[]>>) () -> searchExtra(idx, finalTitle)));
+            futures.add(pool.submit((Callable<List<String[]>>) () -> searchExtra(idx, title)));
         }
         for (Future<List<String[]>> f : futures) {
             try {
@@ -199,7 +190,7 @@ public class Wsyzy extends Spider {
                     urlList.add(pair[1]);
                 }
             } catch (Exception e) {
-                System.out.println("⚠️ [多源] 超时/失败: " + e.getMessage());
+                System.out.println("⚠️ [多源] 副接口超时/失败: " + e.getMessage());
             }
         }
         pool.shutdownNow();
@@ -214,20 +205,42 @@ public class Wsyzy extends Spider {
 
     @Override
     public String searchContent(String key, boolean quick) throws Exception {
-        return searchContent(key, quick, "1");
-    }
+        String encodeKey = URLEncoder.encode(key, "UTF-8");
+        List<Vod> vods = new ArrayList<>();
 
-    @Override
-    public String searchContent(String key, boolean quick, String pg) throws Exception {
-        int start = (Integer.parseInt(pg) - 1) * 20;
-        String url = DOUBAN_SITE + "/search/movie" + DOUBAN_APIKEY
-                + "&q=" + URLEncoder.encode(key, "UTF-8") + "&start=" + start + "&count=20";
-        JSONObject object = new JSONObject(OkHttp.string(url, getDoubanHeader()));
-        JSONArray array = object.optJSONArray("items");
-        if (array == null) array = new JSONArray();
-        List<Vod> list = parseDoubanList(array);
-        int page = Integer.parseInt(pg);
-        return Result.get().vod(list).page(page, Integer.MAX_VALUE, 20, Integer.MAX_VALUE).string();
+        // 优先 suggest 接口
+        try {
+            JSONObject root = new JSONObject(OkHttp.string(SEARCH_API + "&wd=" + encodeKey));
+            JSONArray list = root.optJSONArray("list");
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject it = list.getJSONObject(i);
+                    if (isBlocked(it.optString("name"))) continue;
+                    vods.add(searchToVod(it));
+                }
+            }
+        } catch (Exception e) {
+            System.out.println("⚠️ [主接口] suggest 搜索失败: " + e.getMessage());
+        }
+
+        // suggest 没结果则降级到主接口标准搜索
+        if (vods.isEmpty()) {
+            try {
+                JSONObject root = new JSONObject(OkHttp.string(MAIN_API + "?ac=videolist&wd=" + encodeKey));
+                JSONArray list = root.optJSONArray("list");
+                if (list != null) {
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject it = list.getJSONObject(i);
+                        if (isBlocked(it.optString("vod_name"))) continue;
+                        vods.add(toVod(it));
+                    }
+                }
+            } catch (Exception e) {
+                System.out.println("❌ [主接口] 标准搜索也失败: " + e.getMessage());
+            }
+        }
+
+        return Result.get().vod(vods).string();
     }
 
     @Override
@@ -235,100 +248,9 @@ public class Wsyzy extends Spider {
         return Result.get().parse(0).url(id).string();
     }
 
-    // ==================== 解析豆瓣列表（兼容列表页 + 搜索页） ====================
-
-    private List<Vod> parseDoubanList(JSONArray items) {
-        List<Vod> list = new ArrayList<>();
-        for (int i = 0; i < items.length(); i++) {
-            try {
-                JSONObject raw = items.getJSONObject(i);
-                // 搜索结果在 target 里，列表页是平铺
-                JSONObject item = raw.has("target") ? raw.getJSONObject("target") : raw;
-
-                String name = item.optString("title");
-                if (name.isEmpty() || isBlocked(name)) continue;
-
-                String id = item.optString("id");
-                if (id.isEmpty()) id = raw.optString("target_id");
-
-                // 类型：列表有 type，搜索有 target_type
-                String type = item.optString("type");
-                if (type.isEmpty()) type = raw.optString("target_type");
-                if (type.isEmpty()) {
-                    String uri = item.optString("uri");
-                    if (uri.contains("/tv/")) type = "tv";
-                    else type = "movie";
-                }
-                // show 也当 tv 处理
-                if ("show".equals(type)) type = "tv";
-
-                String vodId = "msearch:" + type + ":" + id;
-                String pic = getDoubanPic(item);
-                String remark = getDoubanRating(item);
-                list.add(new Vod(vodId, name, pic, remark));
-            } catch (Exception ignore) {}
-        }
-        return list;
-    }
-
-    private String getDoubanRating(JSONObject item) {
-        try {
-            double v = item.getJSONObject("rating").optDouble("value", 0);
-            return v > 0 ? "评分：" + v : "";
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    private String getDoubanPic(JSONObject item) {
-        try {
-            // 列表页
-            JSONObject pic = item.optJSONObject("pic");
-            if (pic != null) {
-                String u = pic.optString("normal");
-                if (!u.isEmpty()) return u + "@Referer=https://api.douban.com/@User-Agent=" + Util.CHROME;
-            }
-            // 详情 / 搜索
-            String coverUrl = item.optString("cover_url");
-            if (!coverUrl.isEmpty()) {
-                return coverUrl + "@Referer=https://api.douban.com/@User-Agent=" + Util.CHROME;
-            }
-            JSONObject cover = item.optJSONObject("cover");
-            if (cover != null) {
-                JSONObject image = cover.optJSONObject("image");
-                if (image != null) {
-                    JSONObject normal = image.optJSONObject("normal");
-                    if (normal != null) {
-                        String u = normal.optString("url");
-                        if (!u.isEmpty()) return u + "@Referer=https://api.douban.com/@User-Agent=" + Util.CHROME;
-                    }
-                }
-            }
-        } catch (Exception ignore) {}
-        return "";
-    }
-
-    private String joinArray(JSONArray arr) {
-        if (arr == null || arr.length() == 0) return "";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < arr.length(); i++) {
-            if (i > 0) sb.append(",");
-            sb.append(arr.optString(i));
-        }
-        return sb.toString();
-    }
-
-    private String joinNames(JSONArray arr) {
-        if (arr == null || arr.length() == 0) return "";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < arr.length(); i++) {
-            try {
-                if (i > 0) sb.append(",");
-                sb.append(arr.getJSONObject(i).optString("name"));
-            } catch (Exception ignore) {}
-        }
-        return sb.toString();
-    }
+    // ========================================================
+    // ==================== 内部辅助方法 ======================
+    // ========================================================
 
     private static boolean isBlocked(String name) {
         if (name == null || name.isEmpty()) return false;
@@ -357,20 +279,37 @@ public class Wsyzy extends Spider {
             if (from.isEmpty() || episodes.isEmpty()) continue;
 
             if (BLOCK_CLOUD) {
-                boolean hasDirect = false;
-                for (String ep : episodes.split("#")) {
+                String[] epArr = episodes.split("#");
+                boolean hasDirectEp = false;
+                for (String ep : epArr) {
                     String[] parts = ep.split("\\$");
-                    String u = parts.length > 1 ? parts[parts.length - 1] : parts[0];
-                    if (isDirectLink(u)) {
-                        hasDirect = true;
-                        break;
-                    }
+                    String url = parts.length > 1 ? parts[parts.length - 1] : parts[0];
+                    if (isDirectLink(url)) { hasDirectEp = true; break; }
                 }
-                if (!hasDirect) continue;
+                if (!hasDirectEp) continue;
             }
+
             fromOut.add(prefix == null ? from : "[" + prefix + "]" + from);
             urlOut.add(episodes);
         }
+    }
+
+    private static Vod toVod(JSONObject item) {
+        Vod vod = new Vod();
+        vod.setVodId(item.optString("vod_id"));
+        vod.setVodName(item.optString("vod_name"));
+        vod.setVodPic(item.optString("vod_pic"));
+        vod.setVodRemarks(item.optString("vod_remarks"));
+        return vod;
+    }
+
+    private static Vod searchToVod(JSONObject item) {
+        Vod vod = new Vod();
+        vod.setVodId(item.optString("id"));
+        vod.setVodName(item.optString("name"));
+        vod.setVodPic(item.optString("pic"));
+        vod.setVodRemarks("");
+        return vod;
     }
 
     private static String normalize(String name) {
@@ -380,12 +319,27 @@ public class Wsyzy extends Spider {
         return s.toLowerCase();
     }
 
-    /** 匹配：精确 > 包含 */
-    private static boolean nameMatch(String sourceName, String target) {
-        String n = normalize(sourceName);
-        if (n.isEmpty() || target.isEmpty()) return false;
-        if (n.equals(target)) return true;
-        return n.contains(target) || target.contains(n);
+    // 按 CLASS_PRIORITY 顺序把指定分类置顶，其余分类保持原相对顺序（稳定排序）
+    // 注意：Class 这个 bean 没有 getTypeName() 之类的 getter，只能构造时传入，
+    // 所以排序不能反查 Class 对象取名字，改用调用方传入的平行 names 列表按下标排序。
+    private static void sortClassesByPriority(List<Class> classes, List<String> names) {
+        int n = classes.size();
+        Integer[] idx = new Integer[n];
+        for (int i = 0; i < n; i++) idx[i] = i;
+
+        Arrays.sort(idx, (i1, i2) -> {
+            int p1 = CLASS_PRIORITY.indexOf(names.get(i1));
+            int p2 = CLASS_PRIORITY.indexOf(names.get(i2));
+            if (p1 == -1) p1 = Integer.MAX_VALUE;
+            if (p2 == -1) p2 = Integer.MAX_VALUE;
+            if (p1 != p2) return Integer.compare(p1, p2);
+            return Integer.compare(i1, i2); // 优先级相同则保持原相对顺序，保证稳定排序
+        });
+
+        List<Class> sortedClasses = new ArrayList<>(n);
+        for (int i : idx) sortedClasses.add(classes.get(i));
+        classes.clear();
+        classes.addAll(sortedClasses);
     }
 
     private static List<String[]> searchExtra(int idx, String title) {
@@ -394,35 +348,36 @@ public class Wsyzy extends Spider {
         try {
             String wd = URLEncoder.encode(title, "UTF-8");
             String target = normalize(title);
-            String matchId = null;
 
             if (src.mode == SearchMode.APIJSON_DETAIL) {
-                JSONObject obj = new JSONObject(OkHttp.string(src.baseUrl + "?wd=" + wd + "&ac=detail"));
+                // 搜索详情合一：一次请求直接返回匹配详情，无需二次请求查详情
+                String url = src.baseUrl + "?wd=" + wd + "&ac=detail";
+                JSONObject obj = new JSONObject(OkHttp.string(url));
                 JSONArray list = obj.optJSONArray("list");
                 if (list != null) {
                     for (int j = 0; j < list.length(); j++) {
                         JSONObject extraVod = list.getJSONObject(j);
-                        if (!nameMatch(extraVod.optString("vod_name"), target)) continue;
+                        if (!target.equals(normalize(extraVod.optString("vod_name")))) continue;
                         List<String> fromOut = new ArrayList<>();
                         List<String> urlOut = new ArrayList<>();
-                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"),
-                                fromOut, urlOut, src.label);
-                        for (int k = 0; k < fromOut.size(); k++)
-                            out.add(new String[]{fromOut.get(k), urlOut.get(k)});
-                        break;
+                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"), fromOut, urlOut, src.label);
+                        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
+                        break; // 精确匹配到一条即可
                     }
                 }
                 return out;
             }
 
+            String matchId = null;
+
             if (src.mode == SearchMode.SUGGEST) {
-                JSONObject obj = new JSONObject(OkHttp.string(
-                        src.baseUrl + "/index.php/ajax/suggest.html?mid=1&wd=" + wd));
+                String suggestUrl = src.baseUrl + "/index.php/ajax/suggest.html?mid=1&wd=" + wd;
+                JSONObject obj = new JSONObject(OkHttp.string(suggestUrl));
                 JSONArray list = obj.optJSONArray("list");
                 if (list != null) {
                     for (int j = 0; j < list.length(); j++) {
                         JSONObject it = list.getJSONObject(j);
-                        if (nameMatch(it.optString("name"), target)) {
+                        if (target.equals(normalize(it.optString("name")))) {
                             matchId = it.optString("id");
                             break;
                         }
@@ -436,26 +391,21 @@ public class Wsyzy extends Spider {
                         JSONObject extraVod = dList.getJSONObject(0);
                         List<String> fromOut = new ArrayList<>();
                         List<String> urlOut = new ArrayList<>();
-                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"),
-                                fromOut, urlOut, src.label);
-                        for (int k = 0; k < fromOut.size(); k++)
-                            out.add(new String[]{fromOut.get(k), urlOut.get(k)});
+                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"), fromOut, urlOut, src.label);
+                        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
                     }
                 }
-            } else { // PROVIDE_VOD
+
+            } else {
                 JSONObject obj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=videolist&wd=" + wd));
                 JSONArray list = obj.optJSONArray("list");
                 if (list != null) {
                     for (int j = 0; j < list.length(); j++) {
                         JSONObject it = list.getJSONObject(j);
-                        if (nameMatch(it.optString("vod_name"), target)) {
+                        if (target.equals(normalize(it.optString("vod_name")))) {
                             matchId = it.optString("vod_id");
                             break;
                         }
-                    }
-                    // 没有精确/包含时，取第一条（常见同名资源）
-                    if (matchId == null && list.length() > 0) {
-                        matchId = list.getJSONObject(0).optString("vod_id");
                     }
                 }
                 if (matchId != null) {
@@ -465,15 +415,13 @@ public class Wsyzy extends Spider {
                         JSONObject extraVod = dList.getJSONObject(0);
                         List<String> fromOut = new ArrayList<>();
                         List<String> urlOut = new ArrayList<>();
-                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"),
-                                fromOut, urlOut, src.label);
-                        for (int k = 0; k < fromOut.size(); k++)
-                            out.add(new String[]{fromOut.get(k), urlOut.get(k)});
+                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"), fromOut, urlOut, src.label);
+                        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
                     }
                 }
             }
         } catch (Exception e) {
-            System.out.println("❌ [多源] " + src.label + " 异常: " + e.getMessage());
+            System.out.println("❌ [多源] " + src.label + " 查询异常: " + e.getMessage());
         }
         return out;
     }
