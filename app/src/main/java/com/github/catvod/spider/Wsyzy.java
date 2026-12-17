@@ -104,8 +104,8 @@ public class Wsyzy extends Spider {
     @Override
     public String homeContent(boolean filter) throws Exception {
         List<Class> classes = new ArrayList<>();
-        classes.add(new Class("hot_gaia", "热门电影"));
         classes.add(new Class("tv_hot", "热播剧集"));
+        classes.add(new Class("hot_gaia", "热门电影"));
         classes.add(new Class("show_hot", "热播综艺"));
         return Result.get().classes(classes).string();
     }
