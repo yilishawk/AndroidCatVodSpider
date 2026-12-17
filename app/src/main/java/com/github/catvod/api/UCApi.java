@@ -233,8 +233,9 @@ public class UCApi {
         header.remove("Content-Type");
         if (flag.contains("uc原画")) {
             playUrl = this.getDownload(shareId, stoken, fileId, fileToken, true);
-            // UC 直链必须带 Referer/UA，裸链会被 CDN 403；与 Quark/TianYi 一致走本地代理透传 header
-            return Result.get().url(Launcher.buildProxyUrl(playUrl, header)).octet().header(header).string();
+            // 注意：不能加 .octet()——会让 FongMi 把地址当二进制下载流（mime=application/octet-stream）而不播放。
+            // 直链 403 是链接时效/referer 问题，与返回方式无关，故保持原样。
+            return Result.get().url(playUrl).string();
         } else {
             playUrl = this.getLiveTranscoding(shareId, stoken, fileId, fileToken, flag);
             return Result.get().url(proxyVideoUrl(playUrl, new HashMap<>())).string();
