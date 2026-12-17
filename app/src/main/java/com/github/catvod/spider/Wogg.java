@@ -9,6 +9,7 @@ import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.net.OkHttp;
 import com.github.catvod.utils.Json;
+import com.github.catvod.utils.Path;
 import com.github.catvod.utils.Util;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -19,6 +20,7 @@ import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 
+import java.io.File;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -46,6 +48,13 @@ public class Wogg extends Cloud {
     private static final String[] NAMES = {"玩偶电影片库", "玩偶剧集片库", "臻彩视界片库", "短漫剧片库", "动漫片库", "综艺片库", "纪录片片库", "音乐片库"};
 
     private String siteUrl = HOST;
+
+    // 子类自己的网盘 spider：父类 Cloud 要求 .uc + .uctoken 同时存在才初始化 UC，
+    // 而手机只扫了 Cookie（.uc），所以这里按各自缓存文件独立初始化。
+    private Quark quark;
+    private UC uc;
+    private BaiDuPan baiDuPan;
+    private final Map<String, String[]> playCache = new HashMap<>();
 
     private Map<String, String> getHeader() {
         Map<String, String> header = new HashMap<>();
@@ -81,6 +90,50 @@ public class Wogg extends Cloud {
         } catch (Exception ignored) {
         }
         super.init(context, extend);
+        initPan(context, ext);
+    }
+
+    /** 按各自缓存文件初始化网盘 spider，不依赖父类 Cloud 的 .uctoken 条件 */
+    private void initPan(Context context, JsonObject ext) {
+        String qCookie = "", uCookie = "", bCookie = "";
+        try {
+            qCookie = get(ext, "cookie");
+            uCookie = get(ext, "uccookie");
+            bCookie = get(ext, "bdcookie");
+        } catch (Exception ignored) {
+        }
+        if (new File(Path.tv("quark").getPath()).exists() || !TextUtils.isEmpty(qCookie)) {
+            try {
+                quark = new Quark();
+                quark.init(context, qCookie);
+            } catch (Exception e) {
+                SpiderDebugFilter("Wogg 夸克初始化失败:" + e.getMessage());
+                quark = null;
+            }
+        }
+        if (new File(Path.tv("uc").getPath()).exists() || !TextUtils.isEmpty(uCookie)) {
+            try {
+                uc = new UC();
+                uc.init(context, uCookie);
+            } catch (Exception e) {
+                SpiderDebugFilter("Wogg UC 初始化失败:" + e.getMessage());
+                uc = null;
+            }
+        }
+        if (new File(Path.tv("bd").getPath()).exists() || !TextUtils.isEmpty(bCookie)) {
+            try {
+                baiDuPan = new BaiDuPan();
+                baiDuPan.init(context, bCookie);
+            } catch (Exception e) {
+                SpiderDebugFilter("Wogg 百度初始化失败:" + e.getMessage());
+                baiDuPan = null;
+            }
+        }
+        SpiderDebugFilter("Wogg 网盘初始化 quark=" + (quark != null) + " uc=" + (uc != null) + " bd=" + (baiDuPan != null));
+    }
+
+    private String get(JsonObject o, String key) {
+        return o != null && o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : "";
     }
 
     @Override
@@ -192,7 +245,7 @@ public class Wogg extends Cloud {
         for (Element e : elements) {
             Element a = e.selectFirst(".module-item-pic a[href], .video-name a[href]");
             if (a == null) continue;
-            String vodId = a.attr("href");
+            String vodId = idFromPath(a.attr("href"));
             if (TextUtils.isEmpty(vodId)) continue;
             Element img = e.selectFirst(".module-item-pic img");
             String vodPic = img != null ? attr(img, "data-src", "src") : "";
@@ -210,9 +263,22 @@ public class Wogg extends Cloud {
         return TextUtils.isEmpty(v) ? e.attr(second) : v;
     }
 
+    /** /voddetail/134785.html -> 134785；已是纯数字则原样返回 */
+    private String idFromPath(String href) {
+        if (TextUtils.isEmpty(href)) return "";
+        if (href.matches("\\d+")) return href;
+        try {
+            String path = href.substring(href.indexOf("/voddetail/") + 11).replace(".html", "");
+            return path.matches("\\d+") ? path : href;
+        } catch (Exception e) {
+            return href;
+        }
+    }
+
     @Override
     public String detailContent(List<String> ids) throws Exception {
         String vodId = ids.get(0);
+        // 兼容旧数据里 id 直接是 /voddetail/xxx.html 的情况
         String path = vodId.startsWith("/") ? vodId : "/voddetail/" + vodId + ".html";
         Document doc = Jsoup.parse(get(siteUrl + path));
 
@@ -232,10 +298,12 @@ public class Wogg extends Cloud {
             link = link.trim();
             if (link.startsWith("http") && !shareLinks.contains(link)) shareLinks.add(link);
         }
-        SpiderDebugFilter("Wogg 详情网盘链接数:" + shareLinks.size());
+        SpiderDebugFilter("Wogg 详情网盘链接数:" + shareLinks.size() + " quark=" + (quark != null) + " uc=" + (uc != null) + " bd=" + (baiDuPan != null));
         if (!shareLinks.isEmpty()) {
-            item.setVodPlayUrl(super.detailContentVodPlayUrl(shareLinks));
-            item.setVodPlayFrom(super.detailContentVodPlayFrom(shareLinks));
+            // 用子类自己的网盘 spider 解析（父类 Cloud 因缺 .uctoken 不会初始化 UC）
+            String[] play = resolvePlay(shareLinks);
+            item.setVodPlayUrl(play[0]);
+            item.setVodPlayFrom(play[1]);
         }
 
         Elements elements = doc.select(".video-info-items");
@@ -283,8 +351,66 @@ public class Wogg extends Cloud {
             String pic = img != null ? attr(img, "data-src", "src") : "";
             Element serial = item.selectFirst("a.video-serial");
             String remark = serial != null ? serial.text().trim() : "";
-            list.add(new Vod(a.attr("href"), name, pic, remark));
+            list.add(new Vod(idFromPath(a.attr("href")), name, pic, remark));
         }
         return Result.string(list);
+    }
+
+    /**
+     * 用自己的网盘 spider 解析分享链接，返回 [playUrl, playFrom]。
+     * 每个链接单独解析并保持 from/url 一一对应，避免 Quark 多画质导致的错位。
+     */
+    private String[] resolvePlay(List<String> shareLinks) {
+        String key = com.github.catvod.utils.Util.MD5(android.text.TextUtils.join(",", shareLinks));
+        String[] cached = playCache.get(key);
+        if (cached != null) return cached;
+        List<String> urls = new ArrayList<>();
+        List<String> froms = new ArrayList<>();
+        int no = 0;
+        for (String link : shareLinks) {
+            no++;
+            SpiderDebugFilter("Wogg 解析链接[" + no + "] " + link);
+            String type = panType(link);
+            try {
+                if ("quark".equals(type) && quark != null) {
+                    String u = quark.detailContentVodPlayUrl(java.util.Collections.singletonList(link));
+                    if (!TextUtils.isEmpty(u)) { urls.add(u); froms.add("quark原画#" + String.format("%02d", no) + "_01"); }
+                } else if ("uc".equals(type) && uc != null) {
+                    String u = uc.detailContentVodPlayUrl(java.util.Collections.singletonList(link));
+                    if (!TextUtils.isEmpty(u)) { urls.add(u); froms.add("uc原画" + no + "01"); }
+                } else if ("bd".equals(type) && baiDuPan != null) {
+                    String u = baiDuPan.detailContentVodPlayUrl(java.util.Collections.singletonList(link));
+                    if (!TextUtils.isEmpty(u)) { urls.add(u); froms.add("BD原画#" + String.format("%02d", no) + "_01"); }
+                } else {
+                    SpiderDebugFilter("Wogg 跳过无 spider 的链接 type=" + type);
+                }
+            } catch (Exception e) {
+                SpiderDebugFilter("Wogg 解析失败:" + e.getMessage());
+            }
+        }
+        SpiderDebugFilter("Wogg 解析完成 播放源=" + froms.size());
+        String[] result = new String[]{TextUtils.join("$$$", urls), TextUtils.join("$$$", froms)};
+        playCache.put(key, result);
+        return result;
+    }
+
+    private String panType(String link) {
+        if (link.contains("pan.quark.cn")) return "quark";
+        if (link.contains("drive.uc.cn") || link.contains("uc.cn")) return "uc";
+        if (link.contains("pan.baidu.com")) return "bd";
+        return "";
+    }
+
+    @Override
+    public String playerContent(String flag, String id, List<String> vipFlags) {
+        SpiderDebugFilter("Wogg 播放 flag=" + flag);
+        try {
+            if (flag.contains("quark") && quark != null) return quark.playerContent(flag, id, vipFlags);
+            if (flag.contains("uc") && uc != null) return uc.playerContent(flag, id, vipFlags);
+            if (flag.contains("BD") && baiDuPan != null) return baiDuPan.playerContent(flag, id, vipFlags);
+        } catch (Exception e) {
+            SpiderDebugFilter("Wogg 播放失败:" + e.getMessage());
+        }
+        return Result.get().msg("网盘未登录或解析失败").string();
     }
 }
