@@ -123,8 +123,7 @@ public abstract class AppleVodBase extends Spider {
 
     @Override
     public String homeContent(boolean filter) throws Exception {
-        JSONObject home = new JSONObject();
-        JSONArray classes = new JSONArray();
+        List<Class> classes = new ArrayList<>();
         try {
             JSONObject j = get("/api.php/v2.vod/androidtypes", null);
             JSONArray arr = rows(j);
@@ -149,15 +148,16 @@ public abstract class AppleVodBase extends Spider {
                 }
             });
             for (JSONObject c : ordered) {
-                classes.put(new Class(c.optString("type_id", ""), c.optString("type_name", "")));
+                classes.add(new Class(c.optString("type_id", ""), c.optString("type_name", "")));
             }
         } catch (Exception e) {
             log("homeContent: " + e.getMessage());
         }
-        home.put("class", classes);
-        home.put("filters", new JSONObject());
-        home.put("list", new JSONArray());   // 凯哥定制：首页不要推荐流
-        return home.toString();
+        log("homeContent: classes=" + classes.size());
+        // 必须用 Result + Gson 序列化：手工拼 JSONObject 塞 Class 对象会得到
+        // com.github.catvod.bean.Class@xxx，tvbox 解析不到 type_id/type_name -> 分类全空。
+        // 凯哥定制：首页 list 恒空（给空 Vod 列表，保证 json 里有 "list":[] 字段）。
+        return Result.get().classes(classes).vod(new ArrayList<Vod>()).string();
     }
 
     @Override
