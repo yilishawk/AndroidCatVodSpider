@@ -62,16 +62,15 @@ public class QuarkApi {
         String url = Util.base64Decode(params.get("url"));
         Map header = new Gson().fromJson(Util.base64Decode(params.get("header")), Map.class);
         if (header == null) header = new HashMap<>();
-        List<String> arr = List.of("Range", "Accept", "Accept-Encoding", "Accept-Language", "Cookie", "Origin", "Referer", "Sec-Ch-Ua", "Sec-Ch-Ua-Mobile", "Sec-Ch-Ua-Platform", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "User-Agent");
+        // 编码 header 里的 Cookie/UA/Referer 与直链成对，不能被播放器请求头覆盖，只补 Range
         for (String key : params.keySet()) {
-            for (String s : arr) {
-                if (s.toLowerCase().equals(key.toLowerCase())) {
-                    header.put(key, params.get(key));
-                }
+            if ("Range".equalsIgnoreCase(key) && params.get(key) != null) {
+                header.put("Range", params.get(key));
             }
-
         }
-        if (Util.getExt(url).contains("m3u8")) {
+        boolean m3u8 = Util.getExt(url).contains("m3u8");
+        SpiderDebug.log("quark proxyVideo m3u8=" + m3u8 + " range=" + header.get("Range"));
+        if (m3u8) {
             return getM3u8(url, header);
         }
         return ProxyVideo.proxyMultiThread(url, header);
@@ -87,25 +86,35 @@ public class QuarkApi {
     private Object[] getM3u8(String url, Map header) {
 
         OkResult result = OkHttp.get(url, new HashMap<>(), header);
-        String[] m3u8Arr = result.getBody().split("\n");
+        String body = result.getBody() == null ? "" : result.getBody();
+        String[] m3u8Arr = body.split("\n");
         List<String> listM3u8 = new ArrayList<>();
 
-        String site = url.substring(0, url.lastIndexOf("/")) + "/";
+        String site = url.substring(0, url.lastIndexOf("/") + 1);
         int mediaId = 0;
         for (String oneLine : m3u8Arr) {
-            String thisOne = oneLine;
-            if (oneLine.contains(".ts")) {
-                thisOne = proxyVideoUrl(site + thisOne, header);
+            String thisOne = oneLine.trim();
+            if (!thisOne.isEmpty() && !thisOne.startsWith("#") && thisOne.contains(".ts")) {
+                // 绝对分片原样代理，相对分片才拼 playlist 目录，避免拼出 site+https://... 的坏地址
+                String segment = thisOne.startsWith("http://") || thisOne.startsWith("https://") ? thisOne : site + thisOne;
+                thisOne = proxyVideoUrl(segment, header);
                 mediaId++;
             }
             listM3u8.add(thisOne);
         }
+        SpiderDebug.log("quark getM3u8 code=" + result.getCode() + " segments=" + mediaId);
         String m3u8Str = TextUtils.join("\n", listM3u8);
-        String contentType = result.getResp().get("Content-Type").get(0);
+        Map<String, List<String>> resp = result.getResp();
+        List<String> contentTypes = resp == null ? null : resp.get("Content-Type");
+        String contentType = contentTypes == null || contentTypes.isEmpty() || contentTypes.get(0) == null
+                ? "application/vnd.apple.mpegurl" : contentTypes.get(0);
 
         Map<String, String> respHeaders = new HashMap<>();
-        for (String key : result.getResp().keySet()) {
-            respHeaders.put(key, result.getResp().get(key).get(0));
+        if (resp != null) {
+            for (String key : resp.keySet()) {
+                List<String> values = resp.get(key);
+                if (values != null && !values.isEmpty() && values.get(0) != null) respHeaders.put(key, values.get(0));
+            }
         }
         return new Object[]{result.getCode(), contentType, new ByteArrayInputStream(m3u8Str.getBytes(Charset.forName("UTF-8"))), respHeaders};
     }

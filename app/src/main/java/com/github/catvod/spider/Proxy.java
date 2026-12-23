@@ -2,6 +2,7 @@ package com.github.catvod.spider;
 
 import android.text.TextUtils;
 import android.util.Base64;
+import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
 import com.github.catvod.utils.Json;
 import com.github.catvod.utils.ProxyVideo;
@@ -75,6 +76,18 @@ public class Proxy {
         if ("logs".equals(action) || "kaige_debug".equals(action)) return handleLogsPage();
         if ("get_logs".equals(action)) return handleGetLogs();
         if ("clean".equals(action)) return handleClean();
+        if ("quark".equals(action) || "uc".equals(action)) {
+            // 网盘代理入口：params 含编码后的直链与 Cookie，只记 action/type，不打 params
+            SpiderDebug.log("proxy entry do=" + action + " type=" + params.get("type"));
+            try {
+                Object[] result = "quark".equals(action) ? Quark.proxy(params) : UC.proxy(params);
+                if (result == null) return errorResponse(400, "Unknown type: " + params.get("type"));
+                return result;
+            } catch (Exception e) {
+                SpiderDebug.log("proxy entry do=" + action + " failed: " + e.getMessage());
+                return errorResponse(500, e.getMessage());
+            }
+        }
         log("📨 [Proxy] 收到请求: " + params);
         if ("getPoster".equals(action)) return handleGetPoster(params);
         if ("getTitle".equals(action)) return handleGetTitle(params);
