@@ -1,6 +1,8 @@
 package com.github.catvod.spider;
 
 import android.content.Context;
+import com.github.catvod.api.GuangYaShare;
+import com.github.catvod.api.Pan115Api;
 import com.github.catvod.api.Pan123Api;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.SpiderDebug;
@@ -33,6 +35,8 @@ public class Cloud extends Spider {
     private YiDongYun yiDongYun = null;
     private BaiDuPan baiDuPan = null;
     private Pan123 pan123 = null;
+    private Pan115 pan115 = null;
+    private GuangYa guangYa = null;
     private static final Map<String, ImmutablePair<List<String>, List<String>>> resultMap = new HashMap<>();
     private boolean isQuarkInit = false;
     private boolean isAliInit = false;
@@ -42,6 +46,8 @@ public class Cloud extends Spider {
     private boolean isYiDongYunInit = false;
     private boolean isBaiDuPanInit = false;
     private boolean isPan123Init = false;
+    private boolean isPan115Init = false;
+    private boolean isGuangYaInit = false;
 
     @Override
     public void init(Context context, String extend) throws Exception {
@@ -75,6 +81,11 @@ public class Cloud extends Spider {
             pan123 = new Pan123();
             pan123.init(context, "");
         }
+        // 115/光鸭免转存直链：无缓存也启用，登录只影响受限分享
+        pan115 = new Pan115();
+        pan115.init(context, ext.has("pan115cookie") ? ext.get("pan115cookie").getAsString() : "");
+        guangYa = new GuangYa();
+        guangYa.init(context, "");
 
 
     }
@@ -110,6 +121,12 @@ public class Cloud extends Spider {
                 if (file.getName().equals(".pan123")) {
                     isPan123Init = true;
                 }
+                if (file.getName().equals(".pan115")) {
+                    isPan115Init = true;
+                }
+                if (file.getName().equals(".guangya")) {
+                    isGuangYaInit = true;
+                }
             }
         }
     }
@@ -134,6 +151,10 @@ public class Cloud extends Spider {
         } else if (shareUrl.get(0).matches(Pan123Api.regex) && pan123 != null) {
             SpiderDebug.log("Pan123Api shareUrl：" + Json.toJson(shareUrl));
             return pan123.detailContent(shareUrl);
+        } else if (shareUrl.get(0).matches(Pan115Api.regex) && pan115 != null) {
+            return pan115.detailContent(shareUrl);
+        } else if (shareUrl.get(0).matches(GuangYaShare.regex) && guangYa != null) {
+            return guangYa.detailContent(shareUrl);
         }
         return null;
     }
@@ -156,6 +177,10 @@ public class Cloud extends Spider {
             return baiDuPan.playerContent(flag, id, vipFlags);
         } else if (flag.contains("pan123") && pan123 != null) {
             return pan123.playerContent(flag, id, vipFlags);
+        } else if (flag.contains("115") && pan115 != null) {
+            return pan115.playerContent(flag, id, vipFlags);
+        } else if (flag.contains("光鸭") && guangYa != null) {
+            return guangYa.playerContent(flag, id, vipFlags);
         }/*else {
             return ali.playerContent(flag, id, vipFlags);
         }*/
@@ -231,6 +256,12 @@ public class Cloud extends Spider {
                     } else if (shareLink.matches(Pan123Api.regex) && pan123 != null) {
                         url = pan123.detailContentVodPlayUrl(List.of(shareLink));
                         from = pan123.detailContentVodPlayFrom(List.of(shareLink), finalI);
+                    } else if (shareLink.matches(Pan115Api.regex) && pan115 != null) {
+                        url = pan115.detailContentVodPlayUrl(List.of(shareLink));
+                        from = pan115.detailContentVodPlayFrom(List.of(shareLink), finalI);
+                    } else if (shareLink.matches(GuangYaShare.regex) && guangYa != null) {
+                        url = guangYa.detailContentVodPlayUrl(List.of(shareLink));
+                        from = guangYa.detailContentVodPlayFrom(List.of(shareLink), finalI);
                     }
                     //只有连接不为空才放入进去
                     if (StringUtils.isNoneBlank(url)) {

@@ -1,5 +1,5 @@
 {
-  "spider": "http://gh.halonice.com/https://raw.githubusercontent.com/yilishawk/AndroidCatVodSpider/refs/heads/multiThread/jar/custom_spider.jar;md5;f0eeea735bac38edd29e3748a43071a4",
+  "spider": "http://gh.halonice.com/https://raw.githubusercontent.com/yilishawk/AndroidCatVodSpider/refs/heads/multiThread/jar/custom_spider.jar;md5;12d160937f89a3af719dd99cdd9ba322",
   "lives": [
     {
       "name": "电视直播",
@@ -49,6 +49,22 @@
       "name": "Cookie设置",
       "type": 3,
       "api": "csp_Introduce"
+    },
+    {
+      "key": "Pan115",
+      "name": "115网盘",
+      "type": 3,
+      "api": "csp_Pan115",
+      "searchable": 0,
+      "changeable": 0
+    },
+    {
+      "key": "GuangYa",
+      "name": "光鸭云盘",
+      "type": 3,
+      "api": "csp_GuangYa",
+      "searchable": 0,
+      "changeable": 0
     },
     {
       "key": "Douban",

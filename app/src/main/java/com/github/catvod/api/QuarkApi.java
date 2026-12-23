@@ -569,6 +569,15 @@ public class QuarkApi {
     }
 
     private String getDownload(String shareId, String stoken, String fileId, String fileToken, boolean clean) throws Exception {
+        // 免转存优先：分享凭证直接交 file/download 换直链，失败再回退转存
+        try {
+            Map<String, Object> direct = Json.parseSafe(api("file/download?" + this.pr + "&uc_param_str=", Collections.emptyMap(), Map.of("fids", List.of(fileId), "fids_token", List.of(fileToken), "pwd_id", shareId, "stoken", stoken, "speedup_session", "", "token", ""), 0, "POST"), Map.class);
+            if (direct.get("data") != null) {
+                List<Map<String, Object>> data = (List<Map<String, Object>>) direct.get("data");
+                if (!data.isEmpty() && data.get(0).get("download_url") != null) return data.get(0).get("download_url").toString();
+            }
+        } catch (Exception ignored) {
+        }
         if (!this.saveFileIdCaches.containsKey(fileId)) {
             String saveFileId = save(shareId, stoken, fileId, fileToken, clean);
             if (saveFileId == null) return null;

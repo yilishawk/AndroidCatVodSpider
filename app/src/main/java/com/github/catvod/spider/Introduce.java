@@ -34,6 +34,7 @@ public class Introduce extends Spider {
         classes.add(new Class("6", "pan123"));
         classes.add(new Class("7", "代理服务"));
         classes.add(new Class("8", "光鸭"));
+        classes.add(new Class("9", "115"));
         List<Vod> list = new ArrayList<>();
         String pic = "https://androidcatvodspider.netlify.app/wechat.png";
         String name = "关注我的公众号迷茫";
@@ -110,6 +111,11 @@ public class Introduce extends Spider {
             String pic1 = "https://androidcatvodspider.netlify.app/wechat.png";
             String name1 = "删除代理服务文件";
             vodList.add(new Vod("删除代理服务文件", name1, pic1));
+        }
+        if (tid.equals("9")) {
+            String pic = "https://androidcatvodspider.netlify.app/wechat.png";
+            vodList.add(new Vod("Pan115Cookie", "点击设置Cookie", pic));
+            vodList.add(new Vod("Pan115Clean", "点击删除", pic));
         }
         if (tid.equals("8")) {
             String pic = "https://androidcatvodspider.netlify.app/wechat.png";
@@ -190,6 +196,13 @@ public class Introduce extends Spider {
             return Result.string(item);
         } else if (vodId.equals("删除代理服务文件")) {
             Launcher.deleteServerFiles();
+        } else if (vodId.equals("Pan115Cookie")) {
+            Pan115Api.get().startFlow();
+            return Result.string(item);
+        } else if (vodId.equals("Pan115Clean")) {
+            Pan115Api.get().getCache().delete();
+            Notify.show("删除成功");
+            return Result.string(item);
         } else if (vodId.equals("GuangYaCookie")) {
             GuangYaApi.get().startScan();
             return Result.string(item);
