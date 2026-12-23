@@ -374,7 +374,18 @@ public class Wogg extends Cloud {
             try {
                 if ("quark".equals(type) && quark != null) {
                     String u = quark.detailContentVodPlayUrl(java.util.Collections.singletonList(link));
-                    if (!TextUtils.isEmpty(u)) { urls.add(u); froms.add("quark原画#" + String.format("%02d", no) + "_01"); }
+                    String f = quark.detailContentVodPlayFrom(java.util.Collections.singletonList(link), no);
+                    if (!TextUtils.isEmpty(u) && !TextUtils.isEmpty(f)) {
+                        // u/f 内部都以 $$$ 分组（原画/原画直链/普画[/4K]），逐组对齐，
+                        // 不能只加一条 from，否则壳子只显示第一条线路、普画被丢弃
+                        String[] ug = u.split("\\$\\$\\$");
+                        String[] fg = f.split("\\$\\$\\$");
+                        int groups = Math.min(ug.length, fg.length);
+                        for (int g = 0; g < groups; g++) {
+                            if (!TextUtils.isEmpty(ug[g])) { urls.add(ug[g]); froms.add(fg[g]); }
+                        }
+                        SpiderDebugFilter("Wogg quark 线路 groups=" + groups + " from=" + f);
+                    }
                 } else if ("uc".equals(type) && uc != null) {
                     String u = uc.detailContentVodPlayUrl(java.util.Collections.singletonList(link));
                     if (!TextUtils.isEmpty(u)) { urls.add(u); froms.add("uc原画" + no + "01"); }

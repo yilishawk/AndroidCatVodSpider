@@ -173,6 +173,7 @@ public class QuarkApi {
 
         List<String> playFromtmp = new ArrayList<>();
         playFromtmp.add("quark原画");
+        playFromtmp.add("quark原画直链");
         for (String s : playFrom) {
             playFromtmp.add("quark" + s);
         }
@@ -218,12 +219,18 @@ public class QuarkApi {
                 Notify.show("夸克原画取链失败");
                 return Result.error("夸克原画取链失败");
             }
-            // UC 式直链直出，不再依赖 Launcher 原生代理服务；header 在取链后拼，带最新 __puus 与直链成对
+            // 原画默认走壳子多线程代理（proxyMultiThread）绕单连接限速；
+            // 「原画直链」线路保留直出回退，也可 A/B 对比速度。
+            // header 在取链后拼，带最新 __puus 与直链成对
             Map<String, String> header = getHeaders();
             header.remove("Host");
             header.remove("Content-Type");
-            SpiderDebug.log("quark player original direct host=" + hostOf(playUrl));
-            return Result.get().url(playUrl).header(header).string();
+            if (flag.contains("直链")) {
+                SpiderDebug.log("quark player original direct host=" + hostOf(playUrl));
+                return Result.get().url(playUrl).header(header).string();
+            }
+            SpiderDebug.log("quark player original proxy host=" + hostOf(playUrl));
+            return Result.get().url(proxyVideoUrl(playUrl, header)).header(header).string();
         } else {
             playUrl = this.getLiveTranscoding(shareId, stoken, fileId, fileToken, flag);
             if (StringUtils.isAllBlank(playUrl)) {
@@ -426,7 +433,10 @@ public class QuarkApi {
 
     private boolean getVip() throws Exception {
         Map<String, Object> listData = Json.parseSafe(api("member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true&_ch=home&fetch_identity=true", null, null, 0, "GET"), Map.class);
-        return ((Map<String, String>) listData.get("data")).get("member_type").contains("VIP");
+        Object data = listData == null ? null : listData.get("data");
+        Object memberType = data instanceof Map ? ((Map<?, ?>) data).get("member_type") : null;
+        SpiderDebug.log("quark member_type=" + memberType);
+        return memberType != null && memberType.toString().contains("VIP");
     }
 
     public List<String> getPlayFormatList() {

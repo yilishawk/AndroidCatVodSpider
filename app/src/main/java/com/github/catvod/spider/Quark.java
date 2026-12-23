@@ -55,6 +55,7 @@ public class Quark extends Spider {
 
         for (int i = 1; i <= ids.size(); i++) {
             playFrom.add(String.format("quark原画#%02d_%02d" ,i , index));
+            playFrom.add(String.format("quark原画直链#%02d_%02d" ,i , index));
             for (String s : QuarkApi.get().getPlayFormatList()) {
                 playFrom.add(String.format(Locale.getDefault(), "quark" + s + "#%02d_%02d", i, index));
 
