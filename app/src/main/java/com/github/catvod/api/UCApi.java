@@ -156,6 +156,7 @@ public class UCApi {
                 cache.setUser(User.objectFrom(this.cookie));
                 if (cache.getUser().getCookie().isEmpty()) throw new Exception(this.cookie);
                 initUc(this.cookie);
+                Notify.show("UC登录成功");
             }
 
         } catch (Exception e) {
@@ -164,7 +165,9 @@ public class UCApi {
             stopService();
             startFlow();
         } finally {
-            while (cache.getUser().getCookie().isEmpty()) SystemClock.sleep(250);
+            long deadline = SystemClock.elapsedRealtime() + 130_000;
+            while (cache.getUser().getCookie().isEmpty() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(250);
+            if (cache.getUser().getCookie().isEmpty()) Notify.show("UC登录失败：未完成扫码或登录超时");
         }
     }
 
@@ -475,22 +478,31 @@ public class UCApi {
         params.put("request_id", UUID.randomUUID().toString());
         service = Executors.newScheduledThreadPool(1);
 
+        final long deadline = SystemClock.elapsedRealtime() + 120_000;
         service.scheduleWithFixedDelay(() -> {
-            SpiderDebug.log("----scheduleAtFixedRate" + new Date().toString());
-            String result = OkHttp.string("https://api.open.uc.cn/cas/ajax/getServiceTicketByQrcodeToken?__dt=" + RandomUtils.nextInt(1000, 100000) + "&__t=" + new Date().getTime(), params, getWebHeaders());
-            Map<String, Object> json = Json.parseSafe(result, Map.class);
-            if (json.get("status").equals(new Double(2000000))) {
-                setToken((String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("service_ticket"));
-
+            try {
+                if (SystemClock.elapsedRealtime() > deadline) {
+                    Notify.show("UC登录失败：二维码已过期，请重新扫码");
+                    stopService();
+                    return;
+                }
+                SpiderDebug.log("----scheduleAtFixedRate" + new Date().toString());
+                String result = OkHttp.string("https://api.open.uc.cn/cas/ajax/getServiceTicketByQrcodeToken?__dt=" + RandomUtils.nextInt(1000, 100000) + "&__t=" + new Date().getTime(), params, getWebHeaders());
+                Map<String, Object> json = Json.parseSafe(result, Map.class);
+                Object status = json == null ? null : json.get("status");
+                if (status instanceof Number && ((Number) status).doubleValue() == 2000000) {
+                    setToken((String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("service_ticket"));
+                }
+            } catch (Exception e) {
+                SpiderDebug.log("UC扫码轮询异常: " + e.getMessage());
             }
-
         }, 1, 3, TimeUnit.SECONDS);
     }
 
     private void setToken(String value) {
         this.serviceTicket = value;
         SpiderDebug.log("ServiceTicket:" + value);
-        Notify.show("ServiceTicket:" + value);
+        // 不再把 serviceTicket 明文弹到屏幕
         initUserInfo();
         stopService();
     }

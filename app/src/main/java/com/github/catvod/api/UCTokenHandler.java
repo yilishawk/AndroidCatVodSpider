@@ -191,6 +191,7 @@ public class UCTokenHandler {
 
                 //保存到本地
                 cache.setTokenUser(User.objectFrom(Json.toJson(tokenResData.get("data").getAsJsonObject())));
+                Notify.show("UC登录成功");
                 //停止检验线程，关闭弹窗
                 stopService();
                 return result;
@@ -368,15 +369,19 @@ public class UCTokenHandler {
 
         service = Executors.newScheduledThreadPool(1);
 
+        final long deadline = System.currentTimeMillis() + 120_000;
         service.scheduleWithFixedDelay(() -> {
             try {
+                if (System.currentTimeMillis() > deadline) {
+                    Notify.show("UC登录失败：二维码已过期，请重新扫码");
+                    stopService();
+                    return;
+                }
                 SpiderDebug.log("----checkUC_TOKENStatus中");
-
                 checkUC_TOKENStatus();
-            } catch (UnsupportedEncodingException e) {
-                throw new RuntimeException(e);
+            } catch (Exception e) {
+                SpiderDebug.log("UC Token轮询异常: " + e.getMessage());
             }
-
         }, 1, 3, TimeUnit.SECONDS);
     }
 

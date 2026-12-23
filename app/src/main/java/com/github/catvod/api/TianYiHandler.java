@@ -521,9 +521,11 @@ public class TianYiHandler {
         saveCookie(okResult.get("Set-Cookie"), redirectUrl);
         SpiderDebug.log("扫码返回数据：" + Json.toJson(okResult));
         if (okResult.containsKey("Set-Cookie")) {
-
+            Notify.show("天翼登录成功");
             //停止检验线程，关闭弹窗
             stopService();
+        } else {
+            Notify.show("天翼登录失败：未获取到登录信息");
         }
 
 
@@ -612,15 +614,19 @@ public class TianYiHandler {
 
         service = Executors.newScheduledThreadPool(1);
 
+        final long deadline = System.currentTimeMillis() + 120_000;
         service.scheduleWithFixedDelay(() -> {
+            if (System.currentTimeMillis() > deadline) {
+                Notify.show("天翼登录失败：二维码已过期，请重新扫码");
+                stopService();
+                return;
+            }
             SpiderDebug.log("----checkLoginStatus ing....");
             try {
                 checkLoginStatus(uuid, encryuuid, reqId, lt, paramId, returnUrl);
             } catch (Exception e) {
                 SpiderDebug.log("----checkLoginStatus error" + e.getMessage());
-                throw new RuntimeException(e);
             }
-
         }, 1, 3, TimeUnit.SECONDS);
     }
 

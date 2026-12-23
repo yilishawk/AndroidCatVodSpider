@@ -215,10 +215,11 @@ public class QuarkApi {
         header.remove("Content-Type");
         if (flag.contains("quark原画")) {
             playUrl = this.getDownload(shareId, stoken, fileId, fileToken, true);
-            return Result.get().url( Launcher.buildProxyUrl(playUrl, header)).octet().header(header).string();
+            // 不能加 .octet()：FongMi 会把地址当二进制下载流而不播放（同 UC 12-17 修法）
+            return Result.get().url(Launcher.buildProxyUrl(playUrl, header)).header(header).string();
         } else {
             playUrl = this.getLiveTranscoding(shareId, stoken, fileId, fileToken, flag);
-            return Result.get().url(proxyVideoUrl(playUrl, header)).octet().header(header).string();
+            return Result.get().url(proxyVideoUrl(playUrl, header)).header(header).string();
         }
 
 
@@ -308,6 +309,7 @@ public class QuarkApi {
                 cache.setUser(User.objectFrom(this.cookie));
                 if (cache.getUser().getCookie().isEmpty()) throw new Exception(this.cookie);
                 initQuark(this.cookie);
+                Notify.show("夸克登录成功");
             }
 
         } catch (Exception e) {
@@ -316,7 +318,10 @@ public class QuarkApi {
             stopService();
             startFlow();
         } finally {
-            while (cache.getUser().getCookie().isEmpty()) SystemClock.sleep(250);
+            // 有界等待：扫码流程最长约 2 分钟，超时不再永久挂住调用线程
+            long deadline = SystemClock.elapsedRealtime() + 130_000;
+            while (cache.getUser().getCookie().isEmpty() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(250);
+            if (cache.getUser().getCookie().isEmpty()) Notify.show("夸克登录失败：未完成扫码或登录超时");
         }
     }
 
@@ -327,7 +332,7 @@ public class QuarkApi {
      */
     private String getTokenForQrcodeLogin() {
         Map<String, String> params = new HashMap<>();
-        params.put("client_id", "386");
+        params.put("client_id", "532");
         params.put("v", "1.2");
         params.put("request_id", UUID.randomUUID().toString());
         OkResult res = OkHttp.get("https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin", params, new HashMap<>());
@@ -684,22 +689,31 @@ public class QuarkApi {
         };
         timer.schedule(task, 1000, 2000);*/
 
+        final long deadline = SystemClock.elapsedRealtime() + 120_000;
         service.scheduleWithFixedDelay(() -> {
-            SpiderDebug.log("----scheduleAtFixedRate" + new Date().toString());
-            String result = OkHttp.string("https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken", params, getWebHeaders());
-            Map<String, Object> json = Json.parseSafe(result, Map.class);
-            if (json.get("status").equals(new Double(2000000))) {
-                setToken((String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("service_ticket"));
-
+            try {
+                if (SystemClock.elapsedRealtime() > deadline) {
+                    Notify.show("夸克登录失败：二维码已过期，请重新扫码");
+                    stopService();
+                    return;
+                }
+                SpiderDebug.log("----scheduleAtFixedRate" + new Date().toString());
+                String result = OkHttp.string("https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken", params, getWebHeaders());
+                Map<String, Object> json = Json.parseSafe(result, Map.class);
+                Object status = json == null ? null : json.get("status");
+                if (status instanceof Number && ((Number) status).doubleValue() == 2000000) {
+                    setToken((String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("service_ticket"));
+                }
+            } catch (Exception e) {
+                SpiderDebug.log("夸克扫码轮询异常: " + e.getMessage());
             }
-
         }, 1, 3, TimeUnit.SECONDS);
     }
 
     private void setToken(String value) {
         this.serviceTicket = value;
         SpiderDebug.log("ServiceTicket:" + value);
-        Notify.show("ServiceTicket:" + value);
+        // 不再把 serviceTicket 明文弹到屏幕
         initUserInfo();
         stopService();
     }
