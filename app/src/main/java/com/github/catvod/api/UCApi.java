@@ -5,13 +5,16 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.bean.uc.Cache;
@@ -411,19 +414,31 @@ public class UCApi {
     private void showInput() {
         try {
             int margin = ResUtil.dp2px(16);
-            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            FrameLayout frame = new FrameLayout(Init.context());
-            params.setMargins(margin, margin, margin, margin);
+            LinearLayout frame = new LinearLayout(Init.context());
+            frame.setOrientation(LinearLayout.VERTICAL);
+            frame.setPadding(margin, margin, margin, margin);
             EditText input = new EditText(Init.context());
-            frame.addView(input, params);
-            dialog = new AlertDialog.Builder(Init.getActivity()).setTitle("请输入UC cookie").setView(frame).setNeutralButton("UC二维码", (dialog, which) -> onNeutral()).setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok, (dialog, which) -> onPositive(input.getText().toString())).show();
+            frame.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout row = new LinearLayout(Init.context());
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            Button openApp = new Button(Init.context());
+            openApp.setText("打开App授权");
+            openApp.setOnClickListener(v -> onNeutral(true));
+            Button qrCode = new Button(Init.context());
+            qrCode.setText("二维码");
+            qrCode.setOnClickListener(v -> onNeutral(false));
+            LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            row.addView(openApp, buttonParams);
+            row.addView(qrCode, buttonParams);
+            frame.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            dialog = new AlertDialog.Builder(Init.getActivity()).setTitle("请输入UC cookie").setView(frame).setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok, (dialog, which) -> onPositive(input.getText().toString())).show();
         } catch (Exception ignored) {
         }
     }
 
-    private void onNeutral() {
+    private void onNeutral(boolean openApp) {
         dismiss();
-        Init.execute(this::getQRCode);
+        Init.execute(() -> getQRCode(openApp));
     }
 
     private void onPositive(String text) {
@@ -434,20 +449,29 @@ public class UCApi {
         });
     }
 
-    private void getQRCode() {
+    private void getQRCode(boolean openApp) {
         String token = getQrCodeToken();
-
-        Init.run(() -> openApp(token));
+        String url = "https://su.uc.cn/1_n0ZCv?uc_param_str=dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt&token=" + token + "&client_id=381&uc_biz_str=S%3Acustom%7CC%3Atitlebar_fix";
+        Init.run(() -> openApp(url, token, openApp));
     }
 
-    private void openApp(String token) {
+    private void openApp(String url, String token, boolean openApp) {
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setClassName("com.alicloud.databox", "com.taobao.login4android.scan.QrScanActivity");
-            intent.putExtra("key_scanParam", token);
-            Init.getActivity().startActivity(intent);
-        } catch (Exception e) {
-            showQRCode("https://su.uc.cn/1_n0ZCv?uc_param_str=dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt&token=" + token + "&client_id=381&uc_biz_str=S%3Acustom%7CC%3Atitlebar_fix");
+            boolean opened = false;
+            if (openApp) {
+                for (String pkg : new String[]{"com.UCMobile"}) {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        intent.setPackage(pkg);
+                        Init.getActivity().startActivity(intent);
+                        opened = true;
+                        break;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            if (opened) Notify.show("已拉起UC App，请确认登录");
+            else showQRCode(url);
         } finally {
             Map<String, String> map = new HashMap<>();
             map.put("token", token);
