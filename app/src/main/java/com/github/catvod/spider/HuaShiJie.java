@@ -264,13 +264,33 @@ public class HuaShiJie extends Spider {
         v.setVodActor(info.optString("vod_actor"));
         v.setVodDirector(info.optString("vod_director"));
         v.setVodContent(info.optString("vod_content"));
-        parsePlay(v, info);
+        // 站点改版：get_detail 的 vod_play_list[].urls 只剩 name（无 url），
+        // info 里也不再有 vod_play_url；完整播放地址现由 androiddetail2 的
+        // vod_play_from / vod_play_url（$$$ 分线路、# 分集）提供。
+        String playFrom = "";
+        String playUrl = "";
+        try {
+            String d2raw = get(BASE + "/api.php/v3.vod/androiddetail2?vod_id=" + id);
+            JSONObject d2 = new JSONObject(d2raw).optJSONObject("data");
+            if (d2 != null) {
+                playFrom = d2.optString("vod_play_from", "");
+                playUrl = d2.optString("vod_play_url", "");
+            }
+        } catch (Exception ignored) {
+        }
+        if (!TextUtils.isEmpty(playFrom) && !TextUtils.isEmpty(playUrl)) {
+            v.setVodPlayFrom(playFrom);
+            v.setVodPlayUrl(playUrl);
+        } else {
+            parsePlay(v, info);
+        }
         return Result.string(v);
     }
 
     /**
      * 播放列表：优先结构化 vod_play_list（note 作线路名，urls[].name/url 作选集）；
      * 缺失时回退老格式 vod_play_from / vod_play_url。
+     * 注：站点改版后 androiddetail2 已优先提供完整地址，本方法仅作兜底。
      */
     private static void parsePlay(Vod v, JSONObject info) {
         JSONArray pl = info.optJSONArray("vod_play_list");
