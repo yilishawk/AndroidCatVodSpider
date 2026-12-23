@@ -298,18 +298,25 @@ public class QuarkApi {
             String token = serviceTicket;
             OkResult result = OkHttp.get("https://pan.quark.cn/account/info?st=" + token + "&lw=scan", new HashMap<>(), getWebHeaders());
             Map json = Json.parseSafe(result.getBody(), Map.class);
-            if (json.get("success").equals(Boolean.TRUE)) {
+            SpiderDebug.log("quark account/info success=" + (json == null ? null : json.get("success")) + " code=" + result.getCode());
+            if (json != null && Boolean.TRUE.equals(json.get("success"))) {
                 List<String> cookies = result.getResp().get("set-Cookie");
                 List<String> cookieList = new ArrayList<>();
-                for (String cookie : cookies) {
+                if (cookies != null) for (String cookie : cookies) {
                     cookieList.add(cookie.split(";")[0]);
                 }
-                this.cookie += TextUtils.join(";", cookieList);
+                String joined = TextUtils.join(";", cookieList);
+                this.cookie = (this.cookie == null || this.cookie.isEmpty() || this.cookie.endsWith(";")) ? this.cookie + joined : this.cookie + ";" + joined;
 
                 cache.setUser(User.objectFrom(this.cookie));
-                if (cache.getUser().getCookie().isEmpty()) throw new Exception(this.cookie);
+                if (cache.getUser().getCookie().isEmpty()) throw new Exception("quark cookie cache empty");
                 initQuark(this.cookie);
                 Notify.show("夸克登录成功");
+            } else {
+                Notify.show("夸克登录失败：账号信息校验未通过，请重新扫码");
+                cache.getUser().clean();
+                stopService();
+                return;
             }
 
         } catch (Exception e) {
@@ -318,10 +325,11 @@ public class QuarkApi {
             stopService();
             startFlow();
         } finally {
-            // 有界等待：扫码流程最长约 2 分钟，超时不再永久挂住调用线程
-            long deadline = SystemClock.elapsedRealtime() + 130_000;
+            // 只等扫码完成信号：轮询服务在跑才等（最长 125s），否则立即返回不死等
+            boolean polling = service != null && !service.isShutdown();
+            long deadline = SystemClock.elapsedRealtime() + (polling ? 125_000 : 0);
             while (cache.getUser().getCookie().isEmpty() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(250);
-            if (cache.getUser().getCookie().isEmpty()) Notify.show("夸克登录失败：未完成扫码或登录超时");
+            if (polling && cache.getUser().getCookie().isEmpty()) Notify.show("夸克登录失败：未完成扫码或登录超时");
         }
     }
 
@@ -335,19 +343,26 @@ public class QuarkApi {
         params.put("client_id", "532");
         params.put("v", "1.2");
         params.put("request_id", UUID.randomUUID().toString());
+        // 扫码前清旧 cookie，避免残留污染新登录
+        this.cookie = "";
+        cache.getUser().clean();
         OkResult res = OkHttp.get("https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin", params, new HashMap<>());
         if (this.cookie.isEmpty()) {
             List<String> cookies = res.getResp().get("set-Cookie");
             List<String> cookieList = new ArrayList<>();
-            for (String cookie : cookies) {
+            if (cookies != null) for (String cookie : cookies) {
                 cookieList.add(cookie.split(";")[0]);
             }
             this.cookie = TextUtils.join(";", cookieList);
         }
         Map<String, Object> json = Json.parseSafe(res.getBody(), Map.class);
-        if (Objects.equals(json.get("message"), "ok")) {
-            return (String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("token");
+        SpiderDebug.log("quark getToken message=" + (json == null ? null : json.get("message")));
+        if (json != null && Objects.equals(json.get("message"), "ok")) {
+            String token = (String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("token");
+            SpiderDebug.log("quark qr token empty=" + (token == null || token.isEmpty()));
+            return token == null ? "" : token;
         }
+        Notify.show("夸克登录失败：获取二维码令牌失败");
         return "";
     }
 
@@ -651,7 +666,7 @@ public class QuarkApi {
             intent.putExtra("key_scanParam", token);
             Init.getActivity().startActivity(intent);
         } catch (Exception e) {
-            showQRCode("https://su.quark.cn/4_eMHBJ?uc_param_str=&token=" + token + "&client_id=532&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400");
+            showQRCode("https://su.quark.cn/4_eMHBJ?uc_param_str=&token=" + token + "&client_id=532&ssb=weblogin&uc_biz_str=S%3Acustom%7COPT%3ASAREA%400%7COPT%3AIMMERSIVE%401%7COPT%3ABACK_BTN_STYLE%400");
         } finally {
             Map<String, String> map = new HashMap<>();
             map.put("token", token);
@@ -710,6 +725,7 @@ public class QuarkApi {
                 String result = OkHttp.string("https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken", params, getWebHeaders());
                 Map<String, Object> json = Json.parseSafe(result, Map.class);
                 Object status = json == null ? null : json.get("status");
+                SpiderDebug.log("quark qr poll status=" + status);
                 if (status instanceof Number && ((Number) status).doubleValue() == 2000000) {
                     setToken((String) ((Map<String, Object>) ((Map<String, Object>) json.get("data")).get("members")).get("service_ticket"));
                 }

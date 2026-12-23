@@ -151,7 +151,8 @@ public class UCApi {
                 for (String cookie : cookies) {
                     cookieList.add(cookie.split(";")[0]);
                 }
-                this.cookie += TextUtils.join(";", cookieList);
+                String joined = TextUtils.join(";", cookieList);
+                this.cookie = (this.cookie == null || this.cookie.isEmpty() || this.cookie.endsWith(";")) ? this.cookie + joined : this.cookie + ";" + joined;
 
                 cache.setUser(User.objectFrom(this.cookie));
                 if (cache.getUser().getCookie().isEmpty()) throw new Exception(this.cookie);
