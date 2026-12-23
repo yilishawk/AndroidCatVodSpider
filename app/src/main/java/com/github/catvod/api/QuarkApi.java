@@ -195,6 +195,7 @@ public class QuarkApi {
         }
 
 
+        SpiderDebug.log("quark detail playFrom=" + playFromtmp + " groups=" + playUrl.size() + " files=" + files.size() + " vip=" + isVip);
         Vod vod = new Vod();
         vod.setVodId("");
         vod.setVodContent("");
@@ -207,22 +208,54 @@ public class QuarkApi {
     }
 
     public String playerContent(String[] split, String flag) throws Exception {
-
         String fileId = split[0], fileToken = split[1], shareId = split[2], stoken = split[3];
-        String playUrl = "";
-        Map<String, String> header = getHeaders();
-        header.remove("Host");
-        header.remove("Content-Type");
+        SpiderDebug.log("quark player flag=" + flag);
+        String playUrl;
         if (flag.contains("quark原画")) {
             playUrl = this.getDownload(shareId, stoken, fileId, fileToken, true);
-            // 不能加 .octet()：FongMi 会把地址当二进制下载流而不播放（同 UC 12-17 修法）
-            return Result.get().url(Launcher.buildProxyUrl(playUrl, header)).header(header).string();
+            if (StringUtils.isAllBlank(playUrl)) {
+                SpiderDebug.log("quark player original empty");
+                Notify.show("夸克原画取链失败");
+                return Result.error("夸克原画取链失败");
+            }
+            // UC 式直链直出，不再依赖 Launcher 原生代理服务；header 在取链后拼，带最新 __puus 与直链成对
+            Map<String, String> header = getHeaders();
+            header.remove("Host");
+            header.remove("Content-Type");
+            SpiderDebug.log("quark player original direct host=" + hostOf(playUrl));
+            return Result.get().url(playUrl).header(header).string();
         } else {
             playUrl = this.getLiveTranscoding(shareId, stoken, fileId, fileToken, flag);
+            if (StringUtils.isAllBlank(playUrl)) {
+                SpiderDebug.log("quark player transcoding empty flag=" + flag);
+                Notify.show("夸克转码取链失败");
+                return Result.error("夸克转码取链失败");
+            }
+            Map<String, String> header = getHeaders();
+            header.remove("Host");
+            header.remove("Content-Type");
+            SpiderDebug.log("quark player transcoding host=" + hostOf(playUrl));
             return Result.get().url(proxyVideoUrl(playUrl, header)).header(header).string();
         }
+    }
 
+    private String hostOf(String url) {
+        try { return new java.net.URL(url).getHost(); } catch (Exception e) { return ""; }
+    }
 
+    private boolean probe(String url) {
+        try {
+            Map<String, String> header = getHeaders();
+            header.remove("Host");
+            header.remove("Content-Type");
+            header.put("Range", "bytes=0-0");
+            OkResult r = OkHttp.get(url, new HashMap<>(), header);
+            SpiderDebug.log("quark probe code=" + r.getCode() + " host=" + hostOf(url));
+            return r.getCode() == 200 || r.getCode() == 206;
+        } catch (Exception e) {
+            SpiderDebug.log("quark probe error=" + e.getMessage());
+            return false;
+        }
     }
 
     private String proxyVideoUrl(String url, Map<String, String> header) {
@@ -397,19 +430,14 @@ public class QuarkApi {
     }
 
     public List<String> getPlayFormatList() {
-        if (this.isVip) {
-            return Arrays.asList("4K"/*, "超清", "高清", "普画"*/);
-        } else {
-            return Collections.singletonList("普画");
-        }
+        // 转码档始终保留普画，VIP 另加 4K；避免只有原画一条线路
+        if (this.isVip) return Arrays.asList("4K", "普画");
+        return Collections.singletonList("普画");
     }
 
     private List<String> getPlayFormatQuarkList() {
-        if (this.isVip) {
-            return Arrays.asList("4k", "2k", "super", "high", "normal", "low");
-        } else {
-            return Collections.singletonList("low");
-        }
+        if (this.isVip) return Arrays.asList("4k", "low");
+        return Collections.singletonList("low");
     }
 
     private void getShareToken(ShareData shareData) throws Exception {
@@ -554,10 +582,11 @@ public class QuarkApi {
                     return ((List<String>) ((Map<String, Object>) ((Map<Object, Object>) taskResult.get("data")).get("save_as")).get("save_as_top_fids")).get(0);
                 }
                 retry++;
-                if (retry > 2) break;
+                if (retry > 15) break;
                 Thread.sleep(1000);
             }
         }
+        SpiderDebug.log("quark save failed shareId=" + shareId);
         return null;
     }
 
@@ -569,17 +598,20 @@ public class QuarkApi {
         }
 
         Map<String, Object> transcoding = Json.parseSafe(api("file/v2/play?" + this.pr, Collections.emptyMap(), Map.of("fid", this.saveFileIdCaches.get(fileId), "resolutions", "normal,low,high,super,2k,4k", "supports", "fmp4"), 0, "POST"), Map.class);
-        if (transcoding.get("data") != null && ((Map<Object, Object>) transcoding.get("data")).get("video_list") != null) {
-            String flagId = flag.split("-")[flag.split("-").length - 1];
-            int index = Util.findAllIndexes(getPlayFormatList(), flagId);
-            String quarkFormat = getPlayFormatQuarkList().get(index);
-            for (Map<String, Object> video : (List<Map<String, Object>>) ((Map<Object, Object>) transcoding.get("data")).get("video_list")) {
-                if (video.get("resolution").equals(quarkFormat)) {
+        if (transcoding != null && transcoding.get("data") != null && ((Map<Object, Object>) transcoding.get("data")).get("video_list") != null) {
+            List<Map<String, Object>> videos = (List<Map<String, Object>>) ((Map<Object, Object>) transcoding.get("data")).get("video_list");
+            SpiderDebug.log("quark transcoding flag=" + flag + " count=" + videos.size());
+            if (videos.isEmpty()) return null;
+            String quarkFormat = flag.contains("4K") || flag.contains("4k") ? "4k" : "low";
+            for (Map<String, Object> video : videos) {
+                if (quarkFormat.equals(video.get("resolution")) && video.get("video_info") != null) {
                     return (String) ((Map<String, Object>) video.get("video_info")).get("url");
                 }
             }
-            return (String) ((Map<String, Object>) ((List<Map<String, Object>>) ((Map<Object, Object>) transcoding.get("data")).get("video_list")).get(index).get("video_info")).get("url");
+            Map<String, Object> first = videos.get(0);
+            return first.get("video_info") == null ? null : (String) ((Map<String, Object>) first.get("video_info")).get("url");
         }
+        SpiderDebug.log("quark transcoding empty flag=" + flag);
         return null;
     }
 
@@ -587,11 +619,16 @@ public class QuarkApi {
         // 免转存优先：分享凭证直接交 file/download 换直链，失败再回退转存
         try {
             Map<String, Object> direct = Json.parseSafe(api("file/download?" + this.pr + "&uc_param_str=", Collections.emptyMap(), Map.of("fids", List.of(fileId), "fids_token", List.of(fileToken), "pwd_id", shareId, "stoken", stoken, "speedup_session", "", "token", ""), 0, "POST"), Map.class);
-            if (direct.get("data") != null) {
+            if (direct != null && direct.get("data") != null) {
                 List<Map<String, Object>> data = (List<Map<String, Object>>) direct.get("data");
-                if (!data.isEmpty() && data.get(0).get("download_url") != null) return data.get(0).get("download_url").toString();
+                if (!data.isEmpty() && data.get(0).get("download_url") != null) {
+                    String url = data.get(0).get("download_url").toString();
+                    if (probe(url)) { SpiderDebug.log("quark download no-save ok"); return url; }
+                    SpiderDebug.log("quark download no-save probe failed, fallback save");
+                }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            SpiderDebug.log("quark download no-save error=" + e.getMessage() + ", fallback save");
         }
         if (!this.saveFileIdCaches.containsKey(fileId)) {
             String saveFileId = save(shareId, stoken, fileId, fileToken, clean);
@@ -599,9 +636,15 @@ public class QuarkApi {
             this.saveFileIdCaches.put(fileId, saveFileId);
         }
         Map<String, Object> down = Json.parseSafe(api("file/download?" + this.pr + "&uc_param_str=", Collections.emptyMap(), Map.of("fids", List.of(this.saveFileIdCaches.get(fileId))), 0, "POST"), Map.class);
-        if (down.get("data") != null) {
-            return ((List<Map<String, Object>>) down.get("data")).get(0).get("download_url").toString();
+        if (down != null && down.get("data") != null) {
+            List<Map<String, Object>> data = (List<Map<String, Object>>) down.get("data");
+            if (!data.isEmpty() && data.get(0).get("download_url") != null) {
+                String url = data.get(0).get("download_url").toString();
+                SpiderDebug.log("quark download saved probe=" + probe(url));
+                return url;
+            }
         }
+        SpiderDebug.log("quark download saved empty");
         return null;
     }
 
