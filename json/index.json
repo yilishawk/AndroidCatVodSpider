@@ -2,6 +2,14 @@
   "spider": "http://gh.halonice.com/https://raw.githubusercontent.com/yilishawk/AndroidCatVodSpider/refs/heads/multiThread/jar/custom_spider.jar;md5;c431bd11daef775297fdb3df1d6f0135",
   "lives": [
     {
+      "name": "央视频直播",
+      "type": "0",
+      "pass": true,
+      "url": "http://127.0.0.1:9978/proxy?do=ysp",
+      "epg": "https://epg.112114.xyz/?ch={name}&date={date}",
+      "logo": "https://epg.112114.xyz/logo/{name}.png"
+    },
+    {
       "name": "电视直播",
       "type": "0",
       "pass": true,
@@ -1272,3 +1280,4 @@
   ],
   "wallpaper": "https://bing.ee123.net/img/4k"
 }
+

@@ -88,6 +88,18 @@ public class Proxy {
                 return errorResponse(500, e.getMessage());
             }
         }
+        if ("ysp".equals(action)) {
+            // 央视频直播代理：只记 type/ref，不打 params
+            SpiderDebug.log("proxy entry do=ysp type=" + params.get("type") + " ref=" + params.get("ref"));
+            try {
+                Object[] result = YspLive.proxy(params);
+                if (result == null) return errorResponse(400, "Unknown type: " + params.get("type"));
+                return result;
+            } catch (Exception e) {
+                SpiderDebug.log("proxy entry do=ysp failed: " + e.getMessage());
+                return errorResponse(500, e.getMessage());
+            }
+        }
         log("📨 [Proxy] 收到请求: " + params);
         if ("getPoster".equals(action)) return handleGetPoster(params);
         if ("getTitle".equals(action)) return handleGetTitle(params);
@@ -611,3 +623,4 @@ public class Proxy {
         return new Object[]{code, "text/plain; charset=utf-8", new ByteArrayInputStream(message.getBytes())};
     }
 }
+
