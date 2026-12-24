@@ -1,6 +1,8 @@
 package com.github.catvod.spider;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -265,6 +267,48 @@ class YspHttp {
         } catch (IOException e) {
             return execute(url, headers, null, null, timeoutMs, null);
         }
+    }
+
+    /** 流式 GET（凤凰 HTTP-FLV 长流）：不缓冲整流，关流即关响应。 */
+    static class StreamResult {
+        final int code;
+        final InputStream stream;
+        final Map<String, String> headers;
+
+        StreamResult(int code, InputStream stream, Map<String, String> headers) {
+            this.code = code;
+            this.stream = stream;
+            this.headers = headers;
+        }
+    }
+
+    static StreamResult openStream(String url, Map<String, String> headers, long readTimeoutMs) throws IOException {
+        Request.Builder builder = new Request.Builder().url(url);
+        if (headers != null) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                String name = entry.getKey().toLowerCase(Locale.US);
+                if (name.equals("host") || name.equals("connection") || name.equals("content-length")
+                        || name.equals("expect") || name.equals("upgrade") || name.equals("transfer-encoding")) continue;
+                builder.header(entry.getKey(), entry.getValue());
+            }
+        }
+        final Response response = client(isCctv(url), readTimeoutMs, null).newCall(builder.build()).execute();
+        Map<String, String> respHeaders = new HashMap<>();
+        for (String name : response.headers().names()) {
+            respHeaders.put(name.toLowerCase(Locale.US), response.header(name));
+        }
+        InputStream raw = response.body() != null ? response.body().byteStream() : new java.io.ByteArrayInputStream(new byte[0]);
+        InputStream wrapped = new FilterInputStream(raw) {
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    response.close();
+                }
+            }
+        };
+        return new StreamResult(response.code(), wrapped, respHeaders);
     }
 
     static Result post(String url, String body, String contentType, Map<String, String> headers, long timeoutMs) throws IOException {

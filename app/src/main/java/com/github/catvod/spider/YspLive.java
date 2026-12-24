@@ -166,6 +166,9 @@ public class YspLive {
         extra("农林卫视", "sx-nonglin", "陕西", "nl");
         extra("陕西移动电视", "sx-mobile", "陕西", "11");
         extra("香港卫视", "hkstv", "香港", null);
+        // 凤凰卫视官方（凤凰秀游客 hd=480p HTTP-FLV，播放时现取签名，不缓存签名地址）
+        extra("凤凰中文", "ph-chinese", "香港", "ph:f7f48462-9b13-485b-8101-7b54716411ec");
+        extra("凤凰资讯", "ph-info", "香港", "ph:7c96b084-60e1-40a9-89c5-682b994fb680");
     }
     private static volatile Map<String, String> sxCatalog;
     private static volatile long sxCatalogAt;
@@ -237,6 +240,7 @@ public class YspLive {
         try {
             if (type == null || type.isEmpty()) return channelList();
             if ("manifest".equals(type)) return manifest(params.get("ref"));
+            if ("flv".equals(type)) return phoenixStream(params.get("ref"));
             if ("seg".equals(type)) return segment(params);
             return error(400, "unknown type");
         } catch (Throwable e) {
@@ -259,7 +263,9 @@ public class YspLive {
         for (Extra e : EXTRAS) {
             if (!e.group.equals(group)) { group = e.group; sb.append(group).append(",#genre#\n"); }
             sb.append(e.name).append(",")
-                    .append(Proxy.getUrl()).append("?do=ysp&type=manifest&ref=").append(e.slug)
+                    .append(Proxy.getUrl()).append("?do=ysp&type=")
+                    .append(e.key != null && e.key.startsWith("ph:") ? "flv" : "manifest")
+                    .append("&ref=").append(e.slug)
                     .append("\n");
         }
         SpiderDebug.log("[YSP] channels=" + (DEFS.size() + EXTRAS.size()) + " groups=央视/央卫视/陕西/香港");
@@ -929,7 +935,7 @@ public class YspLive {
         if (group == null) throw new Exception("sx catalog no group");
         Map<String, String> urls = new HashMap<>();
         for (Extra e : EXTRAS) {
-            if (e.key == null) continue;
+            if (e.key == null || e.key.startsWith("ph:")) continue;
             JSONObject ch = group.optJSONObject(e.key);
             String url = ch == null ? null : ch.optString("m3u8", null);
             if (url != null && url.contains("stream.snrtv.com") && url.contains(".m3u8")) urls.put(e.key, url);
@@ -972,6 +978,7 @@ public class YspLive {
 
     private static String extraManifest(Extra e) {
         try {
+            if (e.key != null && e.key.startsWith("ph:")) return null;
             if (e.key != null) {
                 String url = sxCatalog(false).get(e.key);
                 if (url == null) return null;
@@ -1009,6 +1016,68 @@ public class YspLive {
         } catch (Exception ex) {
             SpiderDebug.log("[YSP] extra failed ref=" + e.slug + " err=" + ex.getMessage());
             return null;
+        }
+    }
+
+    // ---------- 凤凰卫视官方（凤凰秀游客 480p FLV） ----------
+    private static Map<String, String> phHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+        headers.put("Referer", "https://www.fengshows.com/live");
+        headers.put("Accept", "application/json");
+        headers.put("fengshows-client", "app(fs-web,1000000);");
+        return headers;
+    }
+
+    private static JSONObject phApi(String path) throws Exception {
+        YspHttp.Result r = YspHttp.get("https://api.fengshows.cn/" + path, phHeaders(), 15_000L);
+        if (r.code < 200 || r.code >= 300) throw new Exception("phoenix api http " + r.code);
+        JSONObject body = new JSONObject(r.text());
+        if (body.has("status") && !"0".equals(String.valueOf(body.opt("status"))))
+            throw new Exception("phoenix api status " + body.opt("status"));
+        JSONObject data = body.optJSONObject("data");
+        return data != null ? data : body;
+    }
+
+    private static Object[] phoenixStream(String slug) {
+        Extra e = slug == null ? null : EXTRA_BY_SLUG.get(slug);
+        if (e == null || e.key == null || !e.key.startsWith("ph:")) return error(404, "unknown channel");
+        String liveId = e.key.substring(3);
+        try {
+            JSONObject detail = phApi("hub/resource/live/" + liveId + "?platform=web");
+            if (detail.optInt("available", 1) == 0 || detail.optBoolean("region_unauthorized", false)
+                    || !"tv".equals(detail.optString("live_type", "tv"))) {
+                SpiderDebug.log("[YSP] phoenix unavailable ref=" + e.slug);
+                return error(404, "phoenix unavailable");
+            }
+            JSONObject ticket = phApi("hub/live/auth-url?live_qa=hd&live_id=" + liveId);
+            String url = ticket.optString("live_url", "");
+            URI uri = new URI(url);
+            String host = uri.getHost() == null ? "" : uri.getHost();
+            int port = uri.getPort();
+            if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                    || !(host.equals("fengshows.cn") || host.endsWith(".fengshows.cn")
+                    || host.equals("fengshows.com") || host.endsWith(".fengshows.com"))
+                    || (port != -1 && port != 80 && port != 443 && port != 8484)
+                    || uri.getPath() == null || !uri.getPath().toLowerCase().endsWith(".flv")) {
+                SpiderDebug.log("[YSP] phoenix bad live_url ref=" + e.slug);
+                return error(502, "phoenix bad live_url");
+            }
+            Map<String, String> headers = phHeaders();
+            headers.put("Accept", "*/*");
+            YspHttp.StreamResult stream = YspHttp.openStream(url, headers, 30_000L);
+            if (stream.code < 200 || stream.code >= 300) {
+                try { stream.stream.close(); } catch (Exception ignored) { }
+                SpiderDebug.log("[YSP] phoenix stream http " + stream.code + " ref=" + e.slug);
+                return error(502, "phoenix stream http " + stream.code);
+            }
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest)");
+            Map<String, String> respHeaders = new HashMap<>();
+            respHeaders.put("Cache-Control", "no-store");
+            return new Object[]{200, "video/x-flv", stream.stream, respHeaders};
+        } catch (Exception ex) {
+            SpiderDebug.log("[YSP] phoenix failed ref=" + e.slug + " err=" + ex.getMessage());
+            return error(502, "phoenix failed: " + ex.getMessage());
         }
     }
 
