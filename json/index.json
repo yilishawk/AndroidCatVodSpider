@@ -83,6 +83,15 @@
       "filterable": 1
     },
     {
+      "key": "Iluju",
+      "name": "爱陆剧",
+      "type": 3,
+      "api": "csp_Iluju",
+      "searchable": 1,
+      "filterable": 1,
+      "changeable": 1
+    },
+    {
       "key": "玩偶",
       "name": "玩偶哥哥",
       "type": 3,

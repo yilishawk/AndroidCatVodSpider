@@ -20,6 +20,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 爱陆剧 iluju（www.iluju.com）—— 纯 JSON API 版
@@ -63,6 +67,80 @@ public class Iluju extends Spider {
     };
 
     private static final Map<String, String> HEADERS = new HashMap<>();
+
+    // ==================== 缓存（详情提速） ====================
+
+    /** token 缓存：按 titleId，过期取 ttlSeconds 的 80%，无 ttl 时保守 300 秒 */
+    private static final ConcurrentHashMap<String, TokenEntry> TOKEN_CACHE = new ConcurrentHashMap<>();
+    /** 详情结果缓存：按完整 id，10 分钟，限 50 条 */
+    private static final ConcurrentHashMap<String, DetailEntry> DETAIL_CACHE = new ConcurrentHashMap<>();
+    private static final long DETAIL_TTL_MS = 10 * 60 * 1000L;
+    private static final int DETAIL_CACHE_MAX = 50;
+    private static final long FACETS_TTL_MS = 6 * 60 * 60 * 1000L;
+    private static volatile JSONObject facetsCache;
+    private static volatile long facetsCacheAt;
+
+    private static class TokenEntry {
+        final String token;
+        final long expireAt;
+
+        TokenEntry(String token, long expireAt) {
+            this.token = token;
+            this.expireAt = expireAt;
+        }
+    }
+
+    private static class DetailEntry {
+        final String result;
+        final long expireAt;
+
+        DetailEntry(String result, long expireAt) {
+            this.result = result;
+            this.expireAt = expireAt;
+        }
+    }
+
+    private static class TokenResult {
+        final String token;
+        final boolean cacheHit;
+
+        TokenResult(String token, boolean cacheHit) {
+            this.token = token;
+            this.cacheHit = cacheHit;
+        }
+    }
+
+    /**
+     * 取 play token：优先缓存，force 时强制刷新。
+     * 详情与播放共用；调用方在 match/resolve 失败且 cacheHit 时 force 重试一次。
+     */
+    private static TokenResult getToken(String titleId, boolean force) {
+        long start = System.currentTimeMillis();
+        if (!force) {
+            TokenEntry e = TOKEN_CACHE.get(titleId);
+            if (e != null && e.expireAt > start) {
+                log("session cost=" + (System.currentTimeMillis() - start) + "ms cache=hit");
+                return new TokenResult(e.token, true);
+            }
+        }
+        JSONObject sess = null;
+        try {
+            sess = postJson("/api/play/session", new JSONObject().put("titleId", titleId).toString(), null);
+        } catch (Exception ex) {
+            log("session 异常 " + ex.getMessage());
+        }
+        String token = sess == null ? "" : sess.optString("token", "");
+        if (!TextUtils.isEmpty(token)) {
+            long ttl = sess.optLong("ttlSeconds", 0);
+            if (ttl <= 0) ttl = 300; // 无 ttl 时保守 300 秒
+            if (TOKEN_CACHE.size() >= DETAIL_CACHE_MAX) TOKEN_CACHE.clear();
+            TOKEN_CACHE.put(titleId, new TokenEntry(token, System.currentTimeMillis() + ttl * 800L));
+        } else {
+            TOKEN_CACHE.remove(titleId);
+        }
+        log("session cost=" + (System.currentTimeMillis() - start) + "ms cache=miss");
+        return new TokenResult(token, false);
+    }
 
     static {
         HEADERS.put("User-Agent", UA);
@@ -149,8 +227,20 @@ public class Iluju extends Spider {
     // ==================== 筛选（facets 动态生成） ====================
 
     private JSONObject facets() {
+        long now = System.currentTimeMillis();
+        if (facetsCache != null && now - facetsCacheAt < FACETS_TTL_MS) {
+            log("facets cache=hit");
+            return facetsCache;
+        }
+        long start = now;
         JSONObject j = getJson("/api/discover?lang=zh&category=drama", null);
-        return j == null ? null : j.optJSONObject("facets");
+        JSONObject f = j == null ? null : j.optJSONObject("facets");
+        if (f != null) {
+            facetsCache = f;
+            facetsCacheAt = System.currentTimeMillis();
+        }
+        log("facets cost=" + (System.currentTimeMillis() - start) + "ms cache=miss");
+        return f != null ? f : facetsCache;
     }
 
     /** 选项列表 → String[][] {{n,v},...} */
@@ -337,14 +427,44 @@ public class Iluju extends Spider {
     public String detailContent(List<String> ids) throws Exception {
         if (ids == null || ids.isEmpty()) return Result.error("缺少视频ID");
         String id = ids.get(0); // 形如 "tv-95842" 或 "movie-123"
+        long totalStart = System.currentTimeMillis();
+        DetailEntry cached = DETAIL_CACHE.get(id);
+        if (cached != null && cached.expireAt > totalStart) {
+            log("detail id=" + id + " total cost=" + (System.currentTimeMillis() - totalStart) + "ms cache=hit");
+            return cached.result;
+        }
         int slash = id.indexOf('/');
         String type = slash > 0 ? id.substring(0, slash) : (id.startsWith("movie") ? "movie" : "tv");
-        String titleId = slash > 0 ? id.substring(slash + 1) : id;
+        final String titleId = slash > 0 ? id.substring(slash + 1) : id;
 
-        JSONObject td = getJson("/api/title/" + enc(type) + "/" + enc(titleId) + "?lang=zh", null);
+        // title 与 session 互不依赖，并行：title 走线程池，session 在调用线程
+        final AtomicReference<JSONObject> tdRef = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        Init.execute(() -> {
+            long start = System.currentTimeMillis();
+            try {
+                tdRef.set(getJson("/api/title/" + enc(type) + "/" + enc(titleId) + "?lang=zh", null));
+            } catch (Exception e) {
+                log("title 异常 " + e.getMessage());
+            } finally {
+                log("title cost=" + (System.currentTimeMillis() - start) + "ms cache=miss");
+                latch.countDown();
+            }
+        });
+        TokenResult tokenResult = getToken(titleId, false);
+        try {
+            latch.await(35, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        JSONObject td = tdRef.get();
         Vod vod = new Vod();
         vod.setVodId(id);
-        if (td == null) return Result.get().vod(vod).string();
+        if (td == null && TextUtils.isEmpty(tokenResult.token)) {
+            log("detail id=" + id + " total cost=" + (System.currentTimeMillis() - totalStart) + "ms cache=miss");
+            return Result.get().vod(vod).string();
+        }
+        if (td == null) td = new JSONObject();
         vod.setVodName(hans(td, "title"));
         vod.setVodPic(img(td.optString("posterUrl")));
         vod.setVodYear(String.valueOf(td.optInt("year")));
@@ -361,17 +481,21 @@ public class Iluju extends Spider {
         JSONArray dir = td.optJSONArray("director");
         if (dir != null && dir.length() > 0) vod.setVodDirector(dir.optString(0));
 
-        // session + match 拿真实线路与分集
-        JSONObject sess = postJson("/api/play/session", new JSONObject().put("titleId", titleId).toString(), null);
-        String token = sess == null ? "" : sess.optString("token", "");
-        if (TextUtils.isEmpty(token)) {
-            log("detail 无 play token titleId=" + titleId);
+        // match 拿真实线路与分集（token 已与 title 并行取得/缓存）
+        if (TextUtils.isEmpty(tokenResult.token)) {
+            log("detail 无 play token titleId=" + titleId + " total cost=" + (System.currentTimeMillis() - totalStart) + "ms cache=miss");
             return Result.get().vod(vod).string();
         }
-        Map<String, String> th = new HashMap<>();
-        th.put("X-Play-Token", token);
-        JSONObject match = postJson("/api/play/match", new JSONObject().put("titleId", titleId).toString(), th);
-        if (match == null) return Result.get().vod(vod).string();
+        JSONObject match = fetchMatch(titleId, tokenResult.token);
+        if ((match == null || match.optJSONArray("seasons") == null) && tokenResult.cacheHit) {
+            // 缓存 token 可能已失效，强制刷新重试一次
+            tokenResult = getToken(titleId, true);
+            if (!TextUtils.isEmpty(tokenResult.token)) match = fetchMatch(titleId, tokenResult.token);
+        }
+        if (match == null) {
+            log("detail id=" + id + " match 失败 total cost=" + (System.currentTimeMillis() - totalStart) + "ms cache=miss");
+            return Result.get().vod(vod).string();
+        }
 
         List<String> froms = new ArrayList<>();
         List<String> urlGroups = new ArrayList<>();
@@ -422,8 +546,27 @@ public class Iluju extends Spider {
             vod.setVodPlayFrom(join(froms, "$$$"));
             vod.setVodPlayUrl(join(urlGroups, "$$$"));
         }
-        log("detail id=" + id + " 线路=" + froms.size());
-        return Result.get().vod(vod).string();
+        String result = Result.get().vod(vod).string();
+        if (!froms.isEmpty()) {
+            if (DETAIL_CACHE.size() >= DETAIL_CACHE_MAX) DETAIL_CACHE.clear();
+            DETAIL_CACHE.put(id, new DetailEntry(result, System.currentTimeMillis() + DETAIL_TTL_MS));
+        }
+        log("detail id=" + id + " 线路=" + froms.size() + " total cost=" + (System.currentTimeMillis() - totalStart) + "ms cache=miss");
+        return result;
+    }
+
+    private JSONObject fetchMatch(String titleId, String token) {
+        long start = System.currentTimeMillis();
+        Map<String, String> th = new HashMap<>();
+        th.put("X-Play-Token", token);
+        JSONObject match = null;
+        try {
+            match = postJson("/api/play/match", new JSONObject().put("titleId", titleId).toString(), th);
+        } catch (Exception e) {
+            log("match 异常 " + e.getMessage());
+        }
+        log("match cost=" + (System.currentTimeMillis() - start) + "ms cache=miss");
+        return match;
     }
 
     // ==================== 播放 ====================
@@ -435,11 +578,25 @@ public class Iluju extends Spider {
         if (p.length < 6) return Result.error("播放信息不完整");
         String titleId = p[0], type = p[1], lineId = p[2], season = p[3], episode = p[4], workId = p[5];
 
-        // 每次播放重新取 session token（避免缓存过期）
-        JSONObject sess = postJson("/api/play/session", new JSONObject().put("titleId", titleId).toString(), null);
-        String token = sess == null ? "" : sess.optString("token", "");
-        if (TextUtils.isEmpty(token)) return Result.error("获取播放凭证失败");
+        // token 与详情共用缓存；resolve 失败且命中缓存时强制刷新重试一次
+        TokenResult tokenResult = getToken(titleId, false);
+        if (TextUtils.isEmpty(tokenResult.token)) return Result.error("获取播放凭证失败");
+        String url = resolveUrl(titleId, type, lineId, season, episode, workId, tokenResult.token);
+        if (TextUtils.isEmpty(url) && tokenResult.cacheHit) {
+            tokenResult = getToken(titleId, true);
+            if (!TextUtils.isEmpty(tokenResult.token))
+                url = resolveUrl(titleId, type, lineId, season, episode, workId, tokenResult.token);
+        }
+        log("player " + id + " -> " + url);
+        if (TextUtils.isEmpty(url)) return Result.error("解析播放地址失败");
+        Result res = Result.get().url(url);
+        if (url.contains("m3u8")) res.m3u8();
+        return res.string();
+    }
 
+    private String resolveUrl(String titleId, String type, String lineId, String season,
+                              String episode, String workId, String token) {
+        long start = System.currentTimeMillis();
         StringBuilder q = new StringBuilder("/api/play/resolve?lang=zh");
         q.append("&titleId=").append(enc(titleId));
         q.append("&type=").append(enc(type));
@@ -455,11 +612,8 @@ public class Iluju extends Spider {
             JSONObject d = r.optJSONObject("data");
             if (d != null) url = d.optString("url", "");
         }
-        log("player " + id + " -> " + url);
-        if (TextUtils.isEmpty(url)) return Result.error("解析播放地址失败");
-        Result res = Result.get().url(url);
-        if (url.contains("m3u8")) res.m3u8();
-        return res.string();
+        log("resolve cost=" + (System.currentTimeMillis() - start) + "ms cache=miss");
+        return url;
     }
 
     // ==================== 工具 ====================
