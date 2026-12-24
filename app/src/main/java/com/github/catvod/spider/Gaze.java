@@ -29,7 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v23-cn-search
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v24-speed
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
  * 【v22-dom：选集 DOM 兜底（2026-12-24 真机日志）】
@@ -39,6 +39,15 @@ import java.util.concurrent.TimeUnit;
  *   新增 dom() 解析线路按钮（默认/dytt 广告… N集）+ 标题/年份/地区/简介；
  *   分类 cap redeem 后 capDone 快速判定、数据优先检查、少点少等；
  *   首页后台预热 /filter?mform=2 先过 CAP 并缓存电视剧列表，点分类走快路径。
+ *
+ * 【v24-speed：分类/详情提速（2026-12-24 用户反馈太慢）】
+ *   审计：load() 等 onPageFinished 是大头（分类 fin 4~6s、详情 fin 7~8s，
+ *   外加 700ms 固定睡眠），而 filter_movielist 响应 / 选集按钮远早于 fin 到达。
+ *   ⇒ 分类/详情改 loadAsync 只提交导航，轮询数据一到立即返回（250ms 一轮）；
+ *   reload 改时间判定防页面没渲染就误重载；详情结果缓存 10 分钟；
+ *   分类缓存 5→15 分钟；首页预热国产后顺带串行预热电视剧/电影/番剧/国漫
+ *   首屏（用户点分类时让路）；category/detail 打分段 timing 日志。
+ *   Cap 点击与播放抓取约定不动（player 仍走原 load()）。
  *
  * 【v23-cn-search：国产预热 + 搜索修复（2026-12-24）】
  *   预热改走国产链接 /filter?mform=2&mcountry=1 并新增「国产剧」分类（tid=cn，
@@ -305,7 +314,7 @@ public class Gaze extends Spider {
     }
     private final java.util.concurrent.ConcurrentHashMap<String, ListCache> listCaches =
             new java.util.concurrent.ConcurrentHashMap<String, ListCache>();
-    private static final long LIST_CACHE_MS = 300000L;
+    private static final long LIST_CACHE_MS = 900000L; // v24: 5→15 分钟，少重抓
     /** v22 预热：首页异步过 CAP 的状态（跨 spider 实例共享，cookie 本就是应用级）。 */
     private static final java.util.concurrent.atomic.AtomicBoolean CAP_WARMING =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -314,6 +323,14 @@ public class Gaze extends Spider {
     /** grab 判定 blob 已播但抓不到直链时置位，playerContent 据此跳过第二轮空等。 */
     private static volatile boolean lastGrabBlobPlaying = false;
     private static final long CAP_WARM_MS = 20 * 60 * 1000L;
+    /** v24：详情结果缓存（mid → 完整 JSON），10 分钟。只缓存取到选集的成功结果；
+     *  命中时不加载播放页，playerContent 本就会自查 path 并按需加载。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, ListCache> detailCaches =
+            new java.util.concurrent.ConcurrentHashMap<String, ListCache>();
+    private static final long DETAIL_CACHE_MS = 600000L;
+    /** v24：有用户分类/搜索在等 listSlot 时 >0，后台预热在每个分类前检查并让路。 */
+    private static final java.util.concurrent.atomic.AtomicInteger LIST_USER_WAITING =
+            new java.util.concurrent.atomic.AtomicInteger(0);
 
     // ===================================================================
     // 首页的纯 HTTP 通道
@@ -1097,9 +1114,29 @@ public class Gaze extends Spider {
      *  CAP 预算被白白烧掉 —— 这是「很多片播不了」的一个主要原因。
      *  超时也返回 true，交给调用方（waitPath / capTick 轮询）继续判断。 */
     private boolean load(final String url, long waitMs) {
+        final long t0 = System.currentTimeMillis();
+        if (!postLoad(url)) return false;
+        long end = t0 + waitMs;
+        while (System.currentTimeMillis() < end && cur().pageFinishedAt < t0) {
+            sleep(200);
+        }
+        boolean fin = cur().pageFinishedAt >= t0;
+        // onPageFinished 之后 DOM/JS 还要跑一下（CAP 组件是前端渲染出来的）
+        sleep(fin ? 700 : 1200);
+        dlog("load " + url + " fin=" + fin + " " + (System.currentTimeMillis() - t0) + "ms");
+        return true;
+    }
+
+    /** v24：只提交导航不等 onPageFinished。分类/详情的数据（filter_movielist 响应、
+     *  选集按钮）远早于 fin（图片/广告/rocket-loader 拖住 fin 4~8s），
+     *  调用方轮询数据一到立即返回。player 仍用上面的 load()，约定不变。 */
+    private boolean loadAsync(final String url) {
+        return postLoad(url);
+    }
+
+    private boolean postLoad(final String url) {
         if (main == null) return false;
         final Slot s = cur();
-        final long t0 = System.currentTimeMillis();
         s.pageWant = url;
         s.pageFinishedAt = 0;
         final boolean[] ok = new boolean[1];
@@ -1127,16 +1164,7 @@ public class Gaze extends Spider {
             posted.await(5000, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {
         }
-        if (!ok[0]) return false;
-        long end = t0 + waitMs;
-        while (System.currentTimeMillis() < end && s.pageFinishedAt < t0) {
-            sleep(200);
-        }
-        boolean fin = s.pageFinishedAt >= t0;
-        // onPageFinished 之后 DOM/JS 还要跑一下（CAP 组件是前端渲染出来的）
-        sleep(fin ? 700 : 1200);
-        dlog("load " + url + " fin=" + fin + " " + (System.currentTimeMillis() - t0) + "ms");
-        return true;
+        return ok[0];
     }
 
     /** 确认注入脚本在（Chromium 偶发丢弃 evaluateJavascript），不在就补一次。 */
@@ -1227,8 +1255,14 @@ public class Gaze extends Spider {
     // ===================================================================
     // v18：用独立的 listSlot，与 playSlot 并行——列表不再排在播放器后面等锁。
     private String fetchList(String query) {
-        if (CAP_WARMING.get()) dlog("list wait warmup query=" + query);
+        return fetchList(query, false);
+    }
+
+    private String fetchList(String query, boolean bg) {
+        if (!bg) LIST_USER_WAITING.incrementAndGet();
+        if (CAP_WARMING.get() && !bg) dlog("list wait warmup query=" + query);
         synchronized (listSlot) {
+            if (!bg) LIST_USER_WAITING.decrementAndGet();
             Slot prev = CUR.get();
             CUR.set(listSlot);
             try {
@@ -1241,39 +1275,51 @@ public class Gaze extends Spider {
 
     private String fetchList0(String query) {
         String url = base + "/filter" + (query == null ? "" : query);
-        if (!load(url, PAGE_READY_MS)) return null;
-        long deadline = System.currentTimeMillis() + LIST_BUDGET_MS;
+        long t0 = System.currentTimeMillis();
+        if (!loadAsync(url)) return null;
+        long deadline = t0 + LIST_BUDGET_MS;
+        long loadAt = t0;
+        long doneSince = 0;
         int round = 0;
         boolean reloaded = false;
-        int doneRounds = 0;
         while (System.currentTimeMillis() < deadline) {
             round++;
-            if (round == 1 || round % 3 == 0) ensureHook();
-            // 数据优先：list 已到就别再点 CAP（redeem 后 widget 还在，点了纯浪费轮次）
+            if (round == 1 || round % 4 == 0) ensureHook();
+            // 数据优先：list 已到就立即返回，不等 onPageFinished、不再点 CAP
             String list = g("list()", 2500);
             if (list == null) list = "";
             if (list.indexOf("mlist") >= 0) {
-                dlog("list ok " + query + " round=" + round + " len=" + list.length());
+                dlog("list ok " + query + " round=" + round + " len=" + list.length()
+                        + " cost=" + (System.currentTimeMillis() - t0) + "ms"
+                        + " fin=" + (listSlot.pageFinishedAt >= loadAt));
                 return list;
             }
             String cap = capTick();
             if (round == 1) dlog("list wait " + query + " cap=" + cap);
-            if ("done".equals(cap)) doneRounds++;
-            // cap-widget 没渲染出来（站点偶尔给「页面暂时不可用」）→ 重载一次；
-            // CAP 已 redeem 但 list 没被 hook 抓到（请求发在 hook 装好前）→ 给一轮宽限后重载，
-            // 不再像 v21 那样 redeem 后还连点三轮、等到 round>=4 才重载。
-            boolean warmed = capWarmAt > 0
-                    && System.currentTimeMillis() - capWarmAt < CAP_WARM_MS;
-            if (!reloaded && ((round >= (warmed ? 2 : 4) && "no-widget".equals(cap))
-                    || doneRounds >= 2)) {
+            long now = System.currentTimeMillis();
+            if ("done".equals(cap)) {
+                if (doneSince == 0) doneSince = now;
+            } else {
+                doneSince = 0;
+            }
+            // 重载改时间判定（v24 异步加载后轮次跑得快，轮次判定会误重载）：
+            // cap-widget 一直没渲染（站点偶尔给「页面暂时不可用」）→ 等够渲染时间再重载；
+            // CAP 已 redeem 但 list 没被 hook 抓到（请求发在 hook 装好前）→ done 持续 1.5s 重载。
+            boolean warmed = capWarmAt > 0 && now - capWarmAt < CAP_WARM_MS;
+            if (!reloaded && (("no-widget".equals(cap) && now - loadAt > (warmed ? 5000 : 9000))
+                    || (doneSince > 0 && now - doneSince > 1500))) {
                 reloaded = true;
-                dlog("list reload " + query + " cap=" + cap);
-                load(url, PAGE_READY_MS);
+                dlog("list reload " + query + " cap=" + cap
+                        + " elapsed=" + (now - t0) + "ms");
+                if (!loadAsync(url)) return null;
+                loadAt = System.currentTimeMillis();
+                doneSince = 0;
                 continue;
             }
-            sleep(500);
+            sleep(250);
         }
-        dlog("list timeout " + query + " round=" + round);
+        dlog("list timeout " + query + " round=" + round
+                + " cost=" + (System.currentTimeMillis() - t0) + "ms");
         snap("list-timeout");
         return null;
     }
@@ -1294,10 +1340,19 @@ public class Gaze extends Spider {
     /** 首页后台预热：异步加载分类页过 CAP（复用 fetchList/capTap），不阻塞 homeContent。
      *  预热国产剧列表并缓存——点国产剧直接命中缓存，点其他分类也已免 CAP 走快路径。
      *  与用户点分类并发时共用 listSlot 锁排队，不串台、不重复过验证。 */
+    private boolean cacheFresh(String key) {
+        ListCache c = listCaches.get(key);
+        return c != null && c.raw != null
+                && System.currentTimeMillis() - c.at < LIST_CACHE_MS;
+    }
+
     private void startCapWarmup() {
         long now = System.currentTimeMillis();
         if (main == null || appCtx == null) return;
-        if (capWarmAt > 0 && now - capWarmAt < CAP_WARM_MS) return;
+        // v24：CAP 还热但分类缓存过期了也要再跑一轮预热补缓存
+        if (capWarmAt > 0 && now - capWarmAt < CAP_WARM_MS
+                && cacheFresh("cn|") && cacheFresh("tv|") && cacheFresh("movie|")
+                && cacheFresh("bangumi|") && cacheFresh("cartoon|")) return;
         if (now - capWarmTryAt < 60000L) return;
         if (!CAP_WARMING.compareAndSet(false, true)) return;
         capWarmTryAt = now;
@@ -1307,13 +1362,38 @@ public class Gaze extends Spider {
                 long t0 = System.currentTimeMillis();
                 boolean ok = false;
                 try {
-                    String raw = fetchList("?mform=2&mcountry=1");
+                    String raw = cacheFresh("cn|") ? null : fetchList("?mform=2&mcountry=1", true);
                     if (raw != null && raw.indexOf("mlist") >= 0) {
                         long at = System.currentTimeMillis();
                         listCaches.put("cn|", new ListCache(raw, at));
                         listCaches.put("tv|&mcountry=1", new ListCache(raw, at));
                         capWarmAt = System.currentTimeMillis();
                         ok = true;
+                    } else if (cacheFresh("cn|")) {
+                        ok = true; // 国产缓存还在（15 分钟内成功过），CAP 视为已热
+                        capWarmAt = System.currentTimeMillis();
+                    }
+                    // v24：顺带串行预热其他常用分类首屏，点 tab 直接命中缓存。
+                    // 用户正在等分类/搜索时让路（每个分类开始前检查），不抢 listSlot。
+                    if (ok) {
+                        String[][] tabs = {{"tv|", "?mform=2"}, {"movie|", "?mform=1"},
+                                {"bangumi|", "?mform=bangumi"},
+                                {"cartoon|", "?mform=chinese_cartoon"}};
+                        for (String[] tab : tabs) {
+                            if (cacheFresh(tab[0])) continue;
+                            if (LIST_USER_WAITING.get() > 0) {
+                                dlog("prewarm yield key=" + tab[0]);
+                                break;
+                            }
+                            long pt0 = System.currentTimeMillis();
+                            String praw = fetchList(tab[1], true);
+                            if (praw != null && praw.indexOf("mlist") >= 0) {
+                                listCaches.put(tab[0],
+                                        new ListCache(praw, System.currentTimeMillis()));
+                            }
+                            dlog("prewarm key=" + tab[0] + " ok=" + (praw != null)
+                                    + " cost=" + (System.currentTimeMillis() - pt0) + "ms");
+                        }
                     }
                 } catch (Throwable th) {
                     dlog("cap warmup err " + th);
@@ -1360,6 +1440,7 @@ public class Gaze extends Spider {
     @Override
     public String categoryContent(String tid, String pg, boolean filter,
                                   HashMap<String, String> extend) throws Exception {
+        long catT0 = System.currentTimeMillis();
         JSONObject out = new JSONObject();
         String t = (tid == null || tid.isEmpty()) ? "all" : tid;
         try {
@@ -1424,7 +1505,8 @@ public class Gaze extends Spider {
             out.put("limit", 20);
             out.put("total", total > 0 ? total : list.length());
             out.put("list", list);
-            dlog("category tid=" + t + " q=" + mformOf(t) + " items=" + list.length() + " total=" + total);
+            dlog("category tid=" + t + " q=" + mformOf(t) + " items=" + list.length()
+                    + " total=" + total + " cost=" + (System.currentTimeMillis() - catT0) + "ms");
         } catch (Throwable e) {
             dlog("category err " + e);
             try {
@@ -1682,37 +1764,49 @@ public class Gaze extends Spider {
                 return out.toString();
             }
             String mid = ids.get(0);
-            if (!load(base + "/play/" + mid, PAGE_READY_MS)) {
+            long detT0 = System.currentTimeMillis();
+            // v24：详情缓存命中直接返回（不加载播放页；player 会自查 path 按需加载）
+            ListCache dc = detailCaches.get(mid);
+            if (dc != null && dc.raw != null
+                    && System.currentTimeMillis() - dc.at < DETAIL_CACHE_MS) {
+                dlog("detail cache hit mid=" + mid
+                        + " age=" + ((System.currentTimeMillis() - dc.at) / 1000) + "s"
+                        + " cost=" + (System.currentTimeMillis() - detT0) + "ms");
+                return dc.raw;
+            }
+            if (!loadAsync(base + "/play/" + mid)) {
                 out.put("list", list);
                 return out.toString();
             }
-            // 同上：load() 不保证页面真的切过去了，慢机 / SPA 下会读到上一部片子的选集和标题
-            if (!waitPath(mid, 6000)) {
-                dlog("detail path miss mid=" + mid);
-                if (!load(base + "/play/" + mid, PAGE_READY_MS) || !waitPath(mid, 6000)) {
-                    dlog("detail path fail mid=" + mid);
-                    out.put("list", list);
-                    return out.toString();
-                }
-            }
+            long loadAt = detT0;
             ensureHook();
             JSONArray eps = null;
             String meta = null;
-            long deadline = System.currentTimeMillis() + DETAIL_BUDGET_MS;
+            long deadline = detT0 + DETAIL_BUDGET_MS;
             boolean reloaded = false;
             int round = 0;
+            String cap = "";
+            // v24：不等 onPageFinished，轮询选集一出立即走；path 先对上防串台
+            // （慢机/SPA 下 DOM 可能还是上一部片子的）。
             while (System.currentTimeMillis() < deadline) {
                 round++;
-                if (round == 1 || round % 3 == 0) ensureHook();
-                String raw = g("eps()", 2500);
-                String cap = (raw != null && raw.length() > 4) ? "eps" : capTick();
-                // CAP 组件没渲染出来、选集也没出来 → 原地等没用，重载一次
-                if (!reloaded && round >= 5 && "no-widget".equals(cap)
-                        && (raw == null || raw.length() <= 4)) {
+                if (round == 1 || round % 4 == 0) ensureHook();
+                String path = ev("(location.pathname||'')", 1200);
+                boolean pathOk = path != null && path.indexOf(mid) >= 0;
+                String raw = pathOk ? g("eps()", 2500) : null;
+                cap = (raw != null && raw.length() > 4) ? "eps" : capTick();
+                long now = System.currentTimeMillis();
+                // 页面一直切不过去 / CAP 组件没渲染且选集也没出来 → 重载一次
+                // （时间判定：异步加载后轮次跑得快，旧 round>=5 会误重载）
+                if (!reloaded && (( !pathOk && now - loadAt > 6000)
+                        || (pathOk && "no-widget".equals(cap)
+                                && (raw == null || raw.length() <= 4)
+                                && now - loadAt > 9000))) {
                     reloaded = true;
-                    dlog("detail reload no-widget mid=" + mid + " round=" + round);
-                    snap("detail-reload mid=" + mid);
-                    load(base + "/play/" + mid, PAGE_READY_MS);
+                    dlog("detail reload mid=" + mid + " pathOk=" + pathOk + " cap=" + cap
+                            + " elapsed=" + (now - detT0) + "ms");
+                    if (!loadAsync(base + "/play/" + mid)) break;
+                    loadAt = System.currentTimeMillis();
                     ensureHook();
                     continue;
                 }
@@ -1726,11 +1820,27 @@ public class Gaze extends Spider {
                     } catch (Exception ignored) {
                     }
                 }
-                sleep(500);
+                sleep(250);
             }
+            long waitMs = System.currentTimeMillis() - detT0;
             // meta/dom 无条件取：eps 为空时标题也不能退化成 id（v21 只在 eps 成功时取 meta）
             meta = g("meta()", 2000);
             JSONObject dom = jsonOf(g("dom()", 2500));
+            // v24 异步加载后选集可能先于线路按钮渲染：eps 已到但 dom 线路为空时
+            // 短等 1.5s 再取，避免丢多线路退化成单线路
+            if (eps != null && eps.length() > 0
+                    && (dom == null || dom.optJSONArray("lines") == null
+                            || dom.optJSONArray("lines").length() == 0)) {
+                for (int i = 0; i < 6; i++) {
+                    sleep(250);
+                    JSONObject d2 = jsonOf(g("dom()", 2500));
+                    if (d2 != null && d2.optJSONArray("lines") != null
+                            && d2.optJSONArray("lines").length() > 0) {
+                        dom = d2;
+                        break;
+                    }
+                }
+            }
             JSONArray domLines = dom == null ? null : dom.optJSONArray("lines");
             if ((eps == null || eps.length() == 0) && dom != null && dom.optInt("eps", 0) > 0) {
                 eps = new JSONArray();
@@ -1840,6 +1950,17 @@ public class Gaze extends Spider {
                 snap("detail-empty mid=" + mid);
             }
             list.put(v);
+            out.put("list", list);
+            String result = out.toString();
+            // 只缓存取到选集的成功结果，失败不缓存免得把空详情钉 10 分钟
+            if (v.has("vod_play_url")) {
+                detailCaches.put(mid, new ListCache(result, System.currentTimeMillis()));
+            }
+            dlog("detail timing mid=" + mid + " cache=miss wait=" + waitMs + "ms"
+                    + " meta=" + (System.currentTimeMillis() - detT0 - waitMs) + "ms"
+                    + " total=" + (System.currentTimeMillis() - detT0) + "ms"
+                    + " round=" + round);
+            return result;
         } catch (Throwable t) {
             dlog("detail err " + t);
         }
