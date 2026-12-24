@@ -29,7 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v24-speed
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v25-fastfail
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
  * 【v22-dom：选集 DOM 兜底（2026-12-24 真机日志）】
@@ -39,6 +39,14 @@ import java.util.concurrent.TimeUnit;
  *   新增 dom() 解析线路按钮（默认/dytt 广告… N集）+ 标题/年份/地区/简介；
  *   分类 cap redeem 后 capDone 快速判定、数据优先检查、少点少等；
  *   首页后台预热 /filter?mform=2 先过 CAP 并缓存电视剧列表，点分类走快路径。
+ *
+ * 【v25-fastfail：按 17:24 真机日志收紧 reload/预算（2026-12-24）】
+ *   日志铁证（v23）：cap 已热时 filter 页 fin~2.9s、filter_movielist 已发出，
+ *   却因 cap=no-widget 在 +0.5s 被 reload 毁掉在途响应，随后 timeout 23s；
+ *   没 reload 的一次 list ok round=1、fetch 3.1s。⇒ 监听 filter_movielist
+ *   POST 时间戳，在途响应未回绝不 reload；列表预算分冷热（热 10s/冷 20s）；
+ *   详情异常上限 22→14s（热）快速返回 meta 兜底；首页卡片缓存改静态
+ *   （实例每调用重建，实例缓存形同虚设，日志里 home http 反复重抓）。
  *
  * 【v24-speed：分类/详情提速（2026-12-24 用户反馈太慢）】
  *   审计：load() 等 onPageFinished 是大头（分类 fin 4~6s、详情 fin 7~8s，
@@ -294,6 +302,9 @@ public class Gaze extends Spider {
         volatile long pageFinishedAt;
         volatile String pageWant;
         volatile long lastCapAt;
+        /** v25：最近一次 filter_movielist POST 时间（shouldInterceptRequest 打点），
+         *  在途响应未回时禁止 reload 毁掉它。 */
+        volatile long lastListPostAt;
         Slot(String name) { this.name = name; }
     }
     private final Slot listSlot = new Slot("list");
@@ -346,8 +357,9 @@ public class Gaze extends Spider {
     //   实测一页 153 条、封面 153/153、豆瓣分 153/153。
     //   ⇒ 首页/「全部」不再依赖 WebView + CAP，秒出；分类页拿不到时也用它兜底。
     // ===================================================================
-    private JSONArray httpAll;
-    private long httpAllAt;
+    // v25：静态缓存——spider 实例每调用可能重建，实例字段缓存形同虚设
+    private static volatile JSONArray httpAll;
+    private static volatile long httpAllAt;
 
     /** 取网页正文（纯 HTTP，不走 WebView）。失败返回 null。 */
     private String httpGet(String url) {
@@ -533,7 +545,7 @@ public class Gaze extends Spider {
     /** 首页卡片（5 分钟缓存）。失败时返回上一次的结果（可能为 null）。 */
     private JSONArray homeCards(boolean force) {
         long now = System.currentTimeMillis();
-        if (!force && httpAll != null && now - httpAllAt < 300000L) return httpAll;
+        if (!force && httpAll != null && now - httpAllAt < 900000L) return httpAll;
         String html = httpGet(base + "/");
         JSONArray arr = html == null ? null : parseHomeCards(html);
         if (arr == null || arr.length() == 0) {
@@ -1064,6 +1076,9 @@ public class Gaze extends Spider {
                 try {
                     String u = r.getUrl() == null ? "" : r.getUrl().toString();
                     // v21 诊断：把 CAP 挑战 / CDN 验证请求也记进来，看验证卡在哪一层
+                    if (u.indexOf("filter_movielist") >= 0) {
+                        s.lastListPostAt = System.currentTimeMillis();
+                    }
                     if (u.indexOf("_murl") >= 0 || u.indexOf("gaze_file_vl") >= 0
                             || u.indexOf("play_source_group") >= 0
                             || u.indexOf("/event/cap/") >= 0 || u.indexOf("/cdn-cgi/") >= 0
@@ -1276,8 +1291,11 @@ public class Gaze extends Spider {
     private String fetchList0(String query) {
         String url = base + "/filter" + (query == null ? "" : query);
         long t0 = System.currentTimeMillis();
+        // v25：预算分冷热——cap 已热时数据约 3s 到，10s 还没到就快速失败走兜底，
+        // 不再空等 20s；冷启动过 CAP 要 13~14s，保留 20s。
+        boolean warm0 = capWarmAt > 0 && t0 - capWarmAt < CAP_WARM_MS;
         if (!loadAsync(url)) return null;
-        long deadline = t0 + LIST_BUDGET_MS;
+        long deadline = t0 + (warm0 ? 10000L : LIST_BUDGET_MS);
         long loadAt = t0;
         long doneSince = 0;
         int round = 0;
@@ -1306,7 +1324,12 @@ public class Gaze extends Spider {
             // cap-widget 一直没渲染（站点偶尔给「页面暂时不可用」）→ 等够渲染时间再重载；
             // CAP 已 redeem 但 list 没被 hook 抓到（请求发在 hook 装好前）→ done 持续 1.5s 重载。
             boolean warmed = capWarmAt > 0 && now - capWarmAt < CAP_WARM_MS;
-            if (!reloaded && (("no-widget".equals(cap) && now - loadAt > (warmed ? 5000 : 9000))
+            // v25：在途 filter_movielist 未回（POST 后 6s 内）绝不 reload——
+            // cap 已热时 no-widget 是正常态，v23 正是 reload 毁了在途响应才 timeout。
+            boolean inFlight = listSlot.lastListPostAt >= loadAt
+                    && now - listSlot.lastListPostAt < 6000;
+            if (!reloaded && !inFlight
+                    && (("no-widget".equals(cap) && now - loadAt > (warmed ? 8000 : 9000))
                     || (doneSince > 0 && now - doneSince > 1500))) {
                 reloaded = true;
                 dlog("list reload " + query + " cap=" + cap
@@ -1782,7 +1805,9 @@ public class Gaze extends Spider {
             ensureHook();
             JSONArray eps = null;
             String meta = null;
-            long deadline = detT0 + DETAIL_BUDGET_MS;
+            // v25：cap 热时详情异常上限 14s 快速返回 meta 兜底，不等满 22s
+            boolean detWarm = capWarmAt > 0 && detT0 - capWarmAt < CAP_WARM_MS;
+            long deadline = detT0 + (detWarm ? 14000L : DETAIL_BUDGET_MS);
             boolean reloaded = false;
             int round = 0;
             String cap = "";
@@ -1801,7 +1826,7 @@ public class Gaze extends Spider {
                 if (!reloaded && (( !pathOk && now - loadAt > 6000)
                         || (pathOk && "no-widget".equals(cap)
                                 && (raw == null || raw.length() <= 4)
-                                && now - loadAt > 9000))) {
+                                && now - loadAt > 7000))) {
                     reloaded = true;
                     dlog("detail reload mid=" + mid + " pathOk=" + pathOk + " cap=" + cap
                             + " elapsed=" + (now - detT0) + "ms");
