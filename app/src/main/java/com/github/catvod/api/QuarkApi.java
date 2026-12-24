@@ -452,14 +452,15 @@ public class QuarkApi {
     }
 
     public List<String> getPlayFormatList() {
-        // 转码档始终保留普画，VIP 另加 4K；避免只有原画一条线路
-        if (this.isVip) return Arrays.asList("4K", "普画");
-        return Collections.singletonList("普画");
+        // 转码档：普画(low) 保底，高清(high/normal) 试档——接口是否给非 VIP 由真机定，
+        // 高清取不到只影响该线路，不动普画；VIP 另加 4K
+        if (this.isVip) return Arrays.asList("4K", "高清", "普画");
+        return Arrays.asList("高清", "普画");
     }
 
     private List<String> getPlayFormatQuarkList() {
-        if (this.isVip) return Arrays.asList("4k", "low");
-        return Collections.singletonList("low");
+        if (this.isVip) return Arrays.asList("4k", "high", "low");
+        return Arrays.asList("high", "low");
     }
 
     private void getShareToken(ShareData shareData) throws Exception {
@@ -622,14 +623,23 @@ public class QuarkApi {
         Map<String, Object> transcoding = Json.parseSafe(api("file/v2/play?" + this.pr, Collections.emptyMap(), Map.of("fid", this.saveFileIdCaches.get(fileId), "resolutions", "normal,low,high,super,2k,4k", "supports", "fmp4"), 0, "POST"), Map.class);
         if (transcoding != null && transcoding.get("data") != null && ((Map<Object, Object>) transcoding.get("data")).get("video_list") != null) {
             List<Map<String, Object>> videos = (List<Map<String, Object>>) ((Map<Object, Object>) transcoding.get("data")).get("video_list");
-            SpiderDebug.log("quark transcoding flag=" + flag + " count=" + videos.size());
+            List<Object> available = new ArrayList<>();
+            for (Map<String, Object> video : videos) available.add(video.get("resolution"));
+            SpiderDebug.log("quark transcoding flag=" + flag + " available=" + available);
             if (videos.isEmpty()) return null;
-            String quarkFormat = flag.contains("4K") || flag.contains("4k") ? "4k" : "low";
-            for (Map<String, Object> video : videos) {
-                if (quarkFormat.equals(video.get("resolution")) && video.get("video_info") != null) {
-                    return (String) ((Map<String, Object>) video.get("video_info")).get("url");
+            // 高清优先 high 其次 normal；普画 low 其次 normal；4K 只认 4k
+            List<String> wanted = flag.contains("4K") || flag.contains("4k") ? Arrays.asList("4k")
+                    : flag.contains("高清") ? Arrays.asList("high", "normal", "super")
+                    : Arrays.asList("low", "normal");
+            for (String format : wanted) {
+                for (Map<String, Object> video : videos) {
+                    if (format.equals(video.get("resolution")) && video.get("video_info") != null) {
+                        String url = (String) ((Map<String, Object>) video.get("video_info")).get("url");
+                        if (StringUtils.isNoneBlank(url)) return url;
+                    }
                 }
             }
+            if (flag.contains("高清")) return null;
             Map<String, Object> first = videos.get(0);
             return first.get("video_info") == null ? null : (String) ((Map<String, Object>) first.get("video_info")).get("url");
         }

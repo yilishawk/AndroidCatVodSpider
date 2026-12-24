@@ -55,14 +55,10 @@ public class ProxyVideo {
     }
 
     public static Object[] proxy(String url, Map<String, String> headers) throws Exception {
-        SpiderDebug.log(" ++start proxy:");
-        SpiderDebug.log(" ++proxy url:" + url);
-        SpiderDebug.log(" ++proxy header:" + Json.toJson(headers));
+        // 不打直链/header 明文（header 含 Cookie）
 
         Response response = OkHttp.newCall(url, headers);
-        SpiderDebug.log(" ++end proxy:");
-        SpiderDebug.log(" ++proxy res code:" + response.code());
-        SpiderDebug.log(" ++proxy res header:" + Json.toJson(response.headers()));
+        SpiderDebug.log("proxy upstream code=" + response.code());
         //    SpiderDebug.log(" ++proxy res data:" + Json.toJson(response.body()));
 
 
@@ -80,9 +76,7 @@ public class ProxyVideo {
         for (String key : response.headers().names()) {
             respHeaders.put(key, response.headers().get(key));
         }
-        SpiderDebug.log("++proxy res contentType:" + contentType);
-        //   SpiderDebug.log("++proxy res body:" + response.body());
-        SpiderDebug.log("++proxy res respHeaders:" + Json.toJson(respHeaders));
+        SpiderDebug.log("proxy upstream contentType=" + contentType);
         return new Object[]{response.code(), contentType, response.body().byteStream(), respHeaders};
     }
 

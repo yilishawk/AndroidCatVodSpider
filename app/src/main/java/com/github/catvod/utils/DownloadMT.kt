@@ -2,11 +2,7 @@ package com.github.catvod.utils
 
 import com.github.catvod.crawler.SpiderDebug
 import com.github.catvod.net.OkHttp
-import com.github.catvod.utils.ProxyVideo.getMimeType
-import com.github.catvod.utils.ProxyVideo.parseRange
 import kotlinx.coroutines.*
-import okhttp3.Response
-import org.apache.commons.lang3.StringUtils
 import java.io.InputStream
 import java.io.SequenceInputStream
 import java.util.*
@@ -15,159 +11,166 @@ import kotlin.math.min
 object DownloadMT {
     private val THREAD_NUM: Int = 16
 
-    private val infos = mutableMapOf<String, Array<Any>>();
-
-    fun proxyMultiThread(url: String, headers: Map<String, String>): Array<out Any?>? = runBlocking {
-        proxyAsync(url, headers)
-    }
-
-    /**
-     * 获取是否分片信息，顺带请求一个1MB块
-     */
-    @Throws(java.lang.Exception::class)
-    fun getInfo(url: String?, headers: Map<String, String>): Array<Any> {
-        val newHeaders: MutableMap<String, String> = java.util.HashMap(headers)
-        newHeaders["Range"] = "bytes=0-" + (1024 * 1024 - 1)
-        newHeaders["range"] = "bytes=0-" + (1024 * 1024 - 1)
-        val info = ProxyVideo.proxy(url, newHeaders)
-        return info
-    }
-
-    private suspend fun proxyAsync(url: String, headers: Map<String, String>): Array<out Any?>? {
-
-        /*  val service = Executors.newFixedThreadPool(THREAD_NUM)*/
-        SpiderDebug.log("--proxyMultiThread: THREAD_NUM: $THREAD_NUM")
-
-
-        try {
-            //缓存，避免每次都请求total等信息
-            var info = infos[url]
-            //第一次请求，请求是否支持range，顺带返回一个1MB块
-            if (info == null) {
-                infos.clear()
-                info = CoroutineScope(Dispatchers.IO).async { getInfo(url, headers) }.await()
-                infos[url] = info/*    //支持分片，先返回这个1MB块
-                    if (info[0] as Int == 206) {
-                        return info
-                    }*/
-            }
-
-            val code = info[0] as Int
-            SpiderDebug.log("-----------code:$code")
-
-            if (code != 206) {
-                return ProxyVideo.proxy(url, headers)
-            }
-            val resHeader = info[3] as MutableMap<String, String>
-            val contentRange =
-                if (StringUtils.isAllBlank(resHeader["Content-Range"])) resHeader["content-range"] else resHeader["Content-Range"]
-
-            SpiderDebug.log("--contentRange:$contentRange")
-            //文件总大小
-            val total = StringUtils.split(contentRange, "/")[1]
-            SpiderDebug.log("--文件总大小:$total")
-
-            //如果文件太小，也不走代理
-            /* if (total.toLong() < 1024 * 1024 * 100) {
-                 return proxy(url, headers)
-             }*/
-            var range = if (StringUtils.isAllBlank(headers["range"])) headers["Range"] else headers["range"]
-            if (StringUtils.isAllBlank(range)) range = "bytes=0-";
-            SpiderDebug.log("---proxyMultiThread,Range:$range")
-            val rangeObj = parseRange(
-                range!!
-            )
-            //没有range,无需分割
-
-            val partList = generatePart(rangeObj, total)
-
-            // 存储执行结果的List
-            val jobs = mutableListOf<Deferred<InputStream>>()
-            val inputStreams = mutableListOf<InputStream>()
-            for ((index, part) in partList.withIndex()) {
-
-
-                val newRange = "bytes=" + part[0] + "-" + part[1]
-                val headerNew: MutableMap<String, String> = HashMap(headers)
-
-                headerNew["range"] = newRange
-                headerNew["Range"] = newRange
-                jobs += CoroutineScope(Dispatchers.IO).async {
-                    val res = downloadRange(url, headerNew)
-                    SpiderDebug.log(
-                        ("---第" + index + "块下载完成" + ";Content-Range:" + (res?.headers())?.get(
-                            "Content-Range"
-                        ))
-                    )
-                    res?.body()!!.byteStream()
-                }
-            }
-            inputStreams += jobs.awaitAll()
-
-            var contentType: String? = ""
-
-
-            //    SpiderDebug.log(" ++proxy res data:" + Json.toJson(response.body()));
-            contentType = resHeader["Content-Type"]
-            if (StringUtils.isAllBlank(contentType)) {
-                contentType = resHeader["content-type"]
-            }
-
-            if (StringUtils.isAllBlank(contentType) && StringUtils.isNoneBlank(resHeader["Content-Disposition"])) {
-                contentType = getMimeType(resHeader["Content-Disposition"])
-            }
-
-
-            /* respHeaders.put("Access-Control-Allow-Credentials", "true");
-        respHeaders.put("Access-Control-Allow-Origin", "*");*/
-            resHeader["Content-Length"] = (partList[THREAD_NUM - 1][1] - partList[0][0] + 1).toString()
-            resHeader.remove("content-length")
-
-            resHeader["Content-Range"] = String.format(
-                "bytes %s-%s/%s", partList[0][0], partList[THREAD_NUM - 1][1], total
-            )
-            resHeader.remove("content-range")
-
-            SpiderDebug.log("----proxy res contentType:$contentType")
-            //   SpiderDebug.log("++proxy res body:" + response.body());
-            SpiderDebug.log("----proxy res respHeaders:" + Json.toJson(resHeader))
-
-            return arrayOf(
-                206, contentType, SequenceInputStream(Vector(inputStreams).elements()), resHeader
-            )
-
-
+    fun proxyMultiThread(url: String, headers: Map<String, String>): Array<out Any?>? {
+        return try {
+            runBlocking { proxyAsync(url, headers) }
         } catch (e: Exception) {
-            SpiderDebug.log("proxyMultiThread error:" + e.message)
-            e.printStackTrace()
-            return null
+            // 多线程层任何失败都回退单线程代理，不能把 null/400 丢给播放器：
+            // 直链能播时，代理至少应以单连接速度能播。
+            SpiderDebug.log("proxyMultiThread fallback single: " + e.message)
+            try {
+                ProxyVideo.proxy(url, normalize(headers))
+            } catch (e2: Exception) {
+                SpiderDebug.log("proxyMultiThread single fallback failed: " + e2.message)
+                null
+            }
         }
     }
 
-    fun generatePart(rangeObj: Map<String?, String>, total: String): List<LongArray> {
-        val totalSize = total.toLong()
-        //超过10GB，分块是32Mb，不然是16MB
-        val partSize = if (totalSize > 1024L * 1024L * 1024L * 10L) 1024 * 1024 * 8 * 4L else 1024 * 1024 * 8 * 2L
+    /** 去掉大小写重复与逐跳头，只保留一份 Range。重复 Range 头会被严格的 CDN 拒绝。 */
+    private fun normalize(headers: Map<String, String>): MutableMap<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val seen = HashSet<String>()
+        for ((key, value) in headers) {
+            val lower = key.lowercase(Locale.ROOT)
+            if (lower in setOf("host", "content-length", "connection", "accept-encoding", "transfer-encoding")) continue
+            if (!seen.add(lower)) continue
+            out[if (lower == "range") "Range" else key] = value
+        }
+        return out
+    }
 
-        var start = rangeObj["start"]!!.toLong()
-        var end = if (StringUtils.isAllBlank(rangeObj["end"])) start + partSize else rangeObj["end"]!!.toLong()
+    private suspend fun proxyAsync(url: String, headers: Map<String, String>): Array<out Any?>? {
+        val base = normalize(headers)
+        val playerRange = base.remove("Range")
 
+        // 探活：1MB Range，只取状态码与响应头，流必须关掉，否则连接被缓存占住。
+        val probeHeaders = HashMap(base)
+        probeHeaders["Range"] = "bytes=0-" + (1024 * 1024 - 1)
+        val info = ProxyVideo.proxy(url, probeHeaders)
+        val code = info[0] as Int
+        (info[2] as? InputStream)?.close()
+        SpiderDebug.log("proxyMultiThread probe code=$code playerRange=$playerRange")
+        if (code != 206) return singleWithRange(url, base, playerRange)
 
-        end = min(end.toDouble(), (totalSize - 1).toDouble()).toLong()
+        @Suppress("UNCHECKED_CAST")
+        val resHeader = HashMap(info[3] as Map<String, String>)
+        val contentRange = resHeader["Content-Range"] ?: resHeader["content-range"]
+        val total = contentRange?.substringAfterLast("/")?.toLongOrNull()
+        if (total == null || total <= 0) return singleWithRange(url, base, playerRange)
+
+        // 解析播放器 Range：无 Range / 开放式 / 显式区间 / 后缀式 bytes=-N
+        var start = 0L
+        var end: Long
+        val chunk = if (total > 1024L * 1024 * 1024 * 10) 1024L * 1024 * 32 else 1024L * 1024 * 16
+        val rangeText = playerRange?.trim()?.removePrefix("bytes=")
+        if (rangeText.isNullOrBlank()) {
+            end = min(total - 1, chunk - 1)
+        } else if (rangeText.startsWith("-")) {
+            val suffix = rangeText.substring(1).toLongOrNull() ?: 0L
+            if (suffix <= 0) return singleWithRange(url, base, playerRange)
+            start = maxOf(0L, total - suffix)
+            end = total - 1
+        } else {
+            val parts = rangeText.split("-", limit = 2)
+            start = parts[0].toLongOrNull() ?: return singleWithRange(url, base, playerRange)
+            if (start < 0 || start >= total) return singleWithRange(url, base, playerRange)
+            val explicitEnd = if (parts.size > 1) parts[1].toLongOrNull() else null
+            end = if (explicitEnd != null) min(explicitEnd, total - 1) else min(total - 1, start + chunk - 1)
+            if (end < start) return singleWithRange(url, base, playerRange)
+        }
+
         val length = end - start + 1
+        // 小区间（探活/头部读取）单连接直达，不开 16 条连接，也不踩分片生成边界。
+        if (length <= 1024L * 1024 * 2) return singleWithRange(url, base, "bytes=$start-$end")
 
-        val size = length / THREAD_NUM
-        val partList: MutableList<LongArray> = ArrayList()
-        for (i in 0..<THREAD_NUM) {
-            val partEnd = min((start + size).toDouble(), end.toDouble()).toLong()
+        val partList = generatePart(start, end)
+        val jobs = mutableListOf<Deferred<InputStream>>()
+        for (part in partList) {
+            val headerNew = HashMap(base)
+            headerNew["Range"] = "bytes=" + part[0] + "-" + part[1]
+            jobs += CoroutineScope(Dispatchers.IO).async {
+                val res = OkHttp.newCall(url, headerNew)
+                val partCode = res.code()
+                if (partCode != 206) {
+                    res.body()?.close()
+                    throw IllegalStateException("part range ${part[0]}-${part[1]} upstream code=$partCode")
+                }
+                res.body()!!.byteStream()
+            }
+        }
+        val inputStreams: List<InputStream> = try {
+            jobs.awaitAll()
+        } catch (e: Exception) {
+            jobs.forEach { it.cancel() }
+            throw e
+        }
 
-            partList.add(longArrayOf(start, partEnd))
-            start = partEnd + 1
+        var contentType = resHeader["Content-Type"] ?: resHeader["content-type"]
+        if (contentType.isNullOrBlank() || contentType.contains("octet-stream")) {
+            // 代理 URL 无扩展名，octet-stream 会让播放器当下载流；按直链扩展名给视频类型。
+            contentType = mimeFromUrl(url) ?: contentType
+        }
+        if (contentType.isNullOrBlank()) contentType = "application/octet-stream"
+
+        // 清逐跳/会误导播放器的响应头，再写本次区间的长度与范围。
+        val clean = HashMap<String, String>()
+        for ((key, value) in resHeader) {
+            val lower = key.lowercase(Locale.ROOT)
+            if (lower in setOf(
+                    "content-length", "content-range", "content-type", "content-disposition",
+                    "content-encoding", "transfer-encoding", "connection", "set-cookie"
+                )
+            ) continue
+            clean[key] = value
+        }
+        clean["Accept-Ranges"] = "bytes"
+        clean["Content-Length"] = length.toString()
+        val full = start == 0L && end == total - 1 && playerRange.isNullOrBlank()
+        if (!full) clean["Content-Range"] = "bytes $start-$end/$total"
+        SpiderDebug.log("proxyMultiThread ok total=$total range=$start-$end parts=${partList.size} type=$contentType")
+        return arrayOf(
+            if (full) 200 else 206,
+            contentType,
+            SequenceInputStream(Vector(inputStreams).elements()),
+            clean
+        )
+    }
+
+    private fun singleWithRange(url: String, base: Map<String, String>, range: String?): Array<out Any?> {
+        val single = HashMap(base)
+        if (!range.isNullOrBlank()) single["Range"] = range
+        return ProxyVideo.proxy(url, single)
+    }
+
+    fun generatePart(start: Long, end: Long): List<LongArray> {
+        val length = end - start + 1
+        val partCount = min(THREAD_NUM.toLong(), maxOf(1L, length / (512L * 1024))).toInt()
+        val size = (length + partCount - 1) / partCount
+        val partList = mutableListOf<LongArray>()
+        var cursor = start
+        while (cursor <= end) {
+            val partEnd = min(cursor + size - 1, end)
+            partList.add(longArrayOf(cursor, partEnd))
+            cursor = partEnd + 1
         }
         return partList
     }
 
-    private fun downloadRange(
-        url: String, headerNew: MutableMap<String, String>
-    ): Response? = OkHttp.newCall(url, headerNew)
+    private fun mimeFromUrl(url: String): String? {
+        val path = url.substringBefore("?").lowercase(Locale.ROOT)
+        return when (path.substringAfterLast(".", "")) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "avi" -> "video/x-msvideo"
+            "mov" -> "video/quicktime"
+            "flv" -> "video/x-flv"
+            "ts" -> "video/MP2T"
+            "wmv" -> "video/x-ms-wmv"
+            "mpg", "mpeg" -> "video/mpeg"
+            "3gp" -> "video/3gpp"
+            else -> null
+        }
+    }
 }
