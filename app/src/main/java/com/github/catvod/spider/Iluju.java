@@ -392,15 +392,24 @@ public class Iluju extends Spider {
                     if (lineName.isEmpty()) lineName = "线路" + (l + 1);
                     if (seasons.length() > 1) lineName = "S" + season + " " + lineName;
                     JSONArray eps = ln.optJSONArray("episodeList");
-                    if (eps == null || eps.length() == 0) continue;
+                    int epCount = ln.optInt("episodeCount", se.optInt("episodes", 0));
                     List<String> one = new ArrayList<>();
-                    for (int e = 0; e < eps.length(); e++) {
-                        JSONObject ep = eps.optJSONObject(e);
-                        if (ep == null) continue;
-                        String epName = ep.optString("name", "第" + (e + 1) + "集");
-                        // playId: titleId|type|lineId|season|episode(1-based)|workId
-                        String playId = titleId + "|" + type + "|" + lineId + "|" + season + "|" + (e + 1) + "|" + workId;
-                        one.add(epName + "$" + playId);
+                    if (eps != null && eps.length() > 0) {
+                        // 第三方线路：用服务端给的 episodeList
+                        for (int e = 0; e < eps.length(); e++) {
+                            JSONObject ep = eps.optJSONObject(e);
+                            if (ep == null) continue;
+                            String epName = ep.optString("name", "第" + (e + 1) + "集");
+                            String playId = titleId + "|" + type + "|" + lineId + "|" + season + "|" + (e + 1) + "|" + workId;
+                            one.add(epName + "$" + playId);
+                        }
+                    } else if (epCount > 0) {
+                        // 官线 official:*：服务端不下发 episodeList，按 episodeCount 生成选集
+                        // （实测 resolve 传 episode=1..epCount 均能拿到对应集真地址）
+                        for (int e = 1; e <= epCount; e++) {
+                            String playId = titleId + "|" + type + "|" + lineId + "|" + season + "|" + e + "|" + workId;
+                            one.add("第" + e + "集$" + playId);
+                        }
                     }
                     if (!one.isEmpty()) {
                         froms.add(lineName);
