@@ -23,6 +23,10 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import android.util.Base64;
 
 /**
  * 央视频直播（ysp 移植）：do=ysp 频道表 / type=manifest 清单 / type=seg 分片。
@@ -138,6 +142,36 @@ public class YspLive {
         def("新疆卫视", "xjws", "2019927403", "600152138");
     }
 
+
+    // ---------- 陕西广电 / 香港卫视（官网动态源，同一代理） ----------
+    private static class Extra {
+        final String name; final String slug; final String group; final String key;
+        Extra(String name, String slug, String group, String key) {
+            this.name = name; this.slug = slug; this.group = group; this.key = key;
+        }
+    }
+    private static final List<Extra> EXTRAS = new ArrayList<>();
+    private static final Map<String, Extra> EXTRA_BY_SLUG = new HashMap<>();
+    private static void extra(String name, String slug, String group, String key) {
+        Extra e = new Extra(name, slug, group, key);
+        EXTRAS.add(e); EXTRA_BY_SLUG.put(slug, e);
+    }
+    static {
+        // 陕西卫视已在央卫视组（央视频源）；这里补陕西广电其余七路官网频道
+        extra("陕西新闻资讯频道", "sx-news", "陕西", "1");
+        extra("陕西都市青春频道", "sx-urban", "陕西", "2");
+        extra("陕西银龄频道", "sx-silver", "陕西", "3");
+        extra("陕西秦腔频道", "sx-qinqiang", "陕西", "5");
+        extra("陕西体育休闲频道", "sx-sports", "陕西", "7");
+        extra("农林卫视", "sx-nonglin", "陕西", "nl");
+        extra("陕西移动电视", "sx-mobile", "陕西", "11");
+        extra("香港卫视", "hkstv", "香港", null);
+    }
+    private static volatile Map<String, String> sxCatalog;
+    private static volatile long sxCatalogAt;
+    private static volatile String hkEntry;
+    private static volatile long hkEntryAt;
+
     // ---------- 状态 ----------
 
     private static class ManifestEntry {
@@ -214,18 +248,35 @@ public class YspLive {
 
     private static Object[] channelList() {
         StringBuilder sb = new StringBuilder();
-        sb.append("央视频,#genre#\n");
+        String group = null;
         for (Def def : DEFS) {
+            String g = def.name.contains("卫视") || def.slug.equals("cetv1") || def.slug.equals("gxpd") ? "央卫视" : "央视";
+            if (!g.equals(group)) { group = g; sb.append(group).append(",#genre#\n"); }
             sb.append(def.name).append(",")
                     .append(Proxy.getUrl()).append("?do=ysp&type=manifest&ref=").append(def.slug)
                     .append("\n");
         }
-        SpiderDebug.log("[YSP] channels=" + DEFS.size());
+        for (Extra e : EXTRAS) {
+            if (!e.group.equals(group)) { group = e.group; sb.append(group).append(",#genre#\n"); }
+            sb.append(e.name).append(",")
+                    .append(Proxy.getUrl()).append("?do=ysp&type=manifest&ref=").append(e.slug)
+                    .append("\n");
+        }
+        SpiderDebug.log("[YSP] channels=" + (DEFS.size() + EXTRAS.size()) + " groups=央视/央卫视/陕西/香港");
         return new Object[]{200, "text/plain; charset=utf-8",
                 new ByteArrayInputStream(sb.toString().getBytes(StandardCharsets.UTF_8))};
     }
 
     private static Object[] manifest(String slug) {
+        Extra extra = slug == null ? null : EXTRA_BY_SLUG.get(slug);
+        if (extra != null) {
+            long start = System.currentTimeMillis();
+            String text = extraManifest(extra);
+            if (text == null) return error(404, "unavailable");
+            SpiderDebug.log("[YSP] manifest ref=" + extra.slug + " cost=" + (System.currentTimeMillis() - start) + "ms");
+            return new Object[]{200, "application/vnd.apple.mpegurl; charset=utf-8",
+                    new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8))};
+        }
         Def def = slug == null ? null : BY_SLUG.get(slug);
         if (def == null) return error(404, "unknown channel");
         long start = System.currentTimeMillis();
@@ -804,6 +855,161 @@ public class YspLive {
             if (i < lines.length - 1) out.append("\n");
         }
         return out.toString();
+    }
+
+    private static String rewriteExtra(String ref, String text, String baseUrl, Map<String, String> headers) {
+        String[] lines = text.replace("\uFEFF", "").replace("\r", "").split("\n", -1);
+        StringBuilder out = new StringBuilder();
+        boolean nextIsVariant = false;
+        Pattern uriPattern = Pattern.compile("URI=\"([^\"]+)\"");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String trimmed = line.trim();
+            if (trimmed.startsWith("#")) {
+                Matcher matcher = uriPattern.matcher(line);
+                StringBuffer replaced = new StringBuffer();
+                while (matcher.find()) {
+                    String absolute = YspManifest.resolve(baseUrl, matcher.group(1));
+                    matcher.appendReplacement(replaced, Matcher.quoteReplacement(
+                            "URI=\"" + proxyUrlRef(ref, absolute, headers, "key") + "\""));
+                }
+                matcher.appendTail(replaced);
+                out.append(replaced);
+                if (trimmed.startsWith("#EXT-X-STREAM-INF")) nextIsVariant = true;
+            } else if (!trimmed.isEmpty()) {
+                String absolute = YspManifest.resolve(baseUrl, trimmed);
+                out.append(proxyUrlRef(ref, absolute, headers, nextIsVariant ? "m3u8" : "ts"));
+                nextIsVariant = false;
+            } else {
+                out.append(line);
+            }
+            if (i < lines.length - 1) out.append("\n");
+        }
+        return out.toString();
+    }
+
+    private static String proxyUrlRef(String ref, String absolute, Map<String, String> headers, String fallbackExt) {
+        if (!absolute.startsWith("http://") && !absolute.startsWith("https://")) return absolute;
+        String key = "s" + md5(ref + "|" + absolute).substring(0, 16);
+        RegistryEntry entry = new RegistryEntry();
+        entry.url = absolute;
+        entry.ref = ref;
+        entry.headers = headers;
+        entry.ignoreQuery = false;
+        entry.expiresAt = System.currentTimeMillis() + 600_000L;
+        synchronized (REGISTRY) {
+            REGISTRY.remove(key);
+            REGISTRY.put(key, entry);
+        }
+        return Proxy.getUrl() + "?do=ysp&type=seg&key=" + key + "&ext=" + extensionOf(absolute, fallbackExt);
+    }
+
+    // ---------- 陕西广电官网目录 ----------
+    private static Map<String, String> sxCatalog(boolean force) throws Exception {
+        long now = System.currentTimeMillis();
+        Map<String, String> hit = sxCatalog;
+        if (hit != null && !force && now - sxCatalogAt < 300_000L) return hit;
+        Map<String, String> headers = new HashMap<>();
+        headers.put("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36");
+        headers.put("Referer", "http://live.snrtv.com/");
+        YspHttp.Result r = YspHttp.get("https://toutiao.cnwest.com/static/v1/group/stream.js", headers, 15_000L);
+        if (r.code < 200 || r.code >= 300) throw new Exception("sx catalog http " + r.code);
+        String script = r.text();
+        Matcher tv = Pattern.compile("\\bvar\\s+sTV\\s*=\\s*\"([A-Za-z0-9+/=]+)\"").matcher(script);
+        Matcher radio = Pattern.compile("\\bvar\\s+sRadio\\s*=\\s*\"([A-Za-z0-9+/=]+)\"").matcher(script);
+        if (!tv.find() || !radio.find() || tv.group(1).length() < 32 || radio.group(1).length() < 16)
+            throw new Exception("sx catalog format");
+        Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec(tv.group(1).substring(0, 16).getBytes(StandardCharsets.UTF_8), "AES"),
+                new IvParameterSpec(radio.group(1).substring(0, 16).getBytes(StandardCharsets.UTF_8)));
+        String plain = new String(cipher.doFinal(Base64.decode(tv.group(1).substring(16), Base64.DEFAULT)), StandardCharsets.UTF_8)
+                .replaceAll("\\u0000+$", "");
+        JSONObject group = new JSONObject(plain).optJSONObject("sxbc");
+        if (group == null) throw new Exception("sx catalog no group");
+        Map<String, String> urls = new HashMap<>();
+        for (Extra e : EXTRAS) {
+            if (e.key == null) continue;
+            JSONObject ch = group.optJSONObject(e.key);
+            String url = ch == null ? null : ch.optString("m3u8", null);
+            if (url != null && url.contains("stream.snrtv.com") && url.contains(".m3u8")) urls.put(e.key, url);
+        }
+        if (urls.isEmpty()) throw new Exception("sx catalog empty");
+        sxCatalog = urls; sxCatalogAt = now;
+        return urls;
+    }
+
+    // ---------- 香港卫视官网入口 ----------
+    private static String hkEntry() throws Exception {
+        long now = System.currentTimeMillis();
+        if (hkEntry != null && now - hkEntryAt < 600_000L) return hkEntry;
+        Map<String, String> headers = hkHeaders();
+        headers.put("Accept", "application/json, text/plain, */*");
+        YspHttp.Result r = YspHttp.get("https://hkstv.tv/services/live/default", headers, 15_000L);
+        if (r.code < 200 || r.code >= 300) throw new Exception("hk channel http " + r.code);
+        JSONObject data = new JSONObject(r.text()).optJSONObject("data");
+        String sourceId = data == null ? "" : data.optString("sourceid", "");
+        if (!sourceId.matches("[A-Za-z0-9_-]{1,64}")) throw new Exception("hk sourceid");
+        YspHttp.Result p = YspHttp.get("https://hkstv.tv/lives/api/player/" + URLEncoder.encode(sourceId, "UTF-8")
+                + "?mode=live&protocal=hls", headers, 15_000L);
+        if (p.code < 200 || p.code >= 300) throw new Exception("hk player http " + p.code);
+        JSONObject pj = new JSONObject(p.text());
+        String url = pj.optString("url", "");
+        if (url.isEmpty() && pj.optJSONObject("data") != null) url = pj.optJSONObject("data").optString("url", "");
+        url = url.replaceFirst("^http:", "https:");
+        if (!url.startsWith("https://webcast.hkstv.tv/livestream/" + sourceId + "/playlist.m3u8"))
+            throw new Exception("hk entry url");
+        hkEntry = url; hkEntryAt = now;
+        return url;
+    }
+
+    private static Map<String, String> hkHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+        headers.put("Referer", "https://hkstv.tv/");
+        return headers;
+    }
+
+    private static String extraManifest(Extra e) {
+        try {
+            if (e.key != null) {
+                String url = sxCatalog(false).get(e.key);
+                if (url == null) return null;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    String req = stripQuery(url) + "?_=" + (System.currentTimeMillis() / 1000) + (attempt > 0 ? "-" + attempt : "");
+                    YspHttp.Result r = YspHttp.get(req, null, attempt < 2 ? 3_000L : 15_000L);
+                    if (r.code >= 200 && r.code < 300 && r.text().trim().startsWith("#EXTM3U"))
+                        return rewriteExtra(e.slug, r.text(), req, null);
+                    if (r.code == 404) {
+                        String fresh = sxCatalog(true).get(e.key);
+                        if (fresh != null && !fresh.equals(url)) { url = fresh; continue; }
+                    }
+                }
+                return null;
+            }
+            String entry = hkEntry();
+            Map<String, String> headers = hkHeaders();
+            YspHttp.Result master = YspHttp.get(entry, headers, 15_000L);
+            if (master.code < 200 || master.code >= 300 || !master.text().trim().startsWith("#EXTM3U")) return null;
+            String variant = null;
+            String[] lines = master.text().replace("\r", "").split("\n");
+            for (int i = 0; i < lines.length; i++) {
+                if (!lines[i].trim().startsWith("#EXT-X-STREAM-INF")) continue;
+                for (int j = i + 1; j < lines.length; j++) {
+                    String v = lines[j].trim();
+                    if (!v.isEmpty() && !v.startsWith("#")) { variant = YspManifest.resolve(entry, v); break; }
+                }
+                if (variant != null) break;
+            }
+            if (variant == null) return rewriteExtra(e.slug, master.text(), entry, headers);
+            if (!variant.startsWith("https://webcast.hkstv.tv/livestream/")) return null;
+            YspHttp.Result media = YspHttp.get(variant, headers, 15_000L);
+            if (media.code < 200 || media.code >= 300 || !media.text().contains("#EXTINF:")) return null;
+            return rewriteExtra(e.slug, media.text(), variant, headers);
+        } catch (Exception ex) {
+            SpiderDebug.log("[YSP] extra failed ref=" + e.slug + " err=" + ex.getMessage());
+            return null;
+        }
     }
 
     private static String proxyUrl(Def def, String absolute, boolean cast, String fallbackExt) {
