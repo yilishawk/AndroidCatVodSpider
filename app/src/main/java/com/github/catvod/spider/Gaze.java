@@ -29,7 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v26-listguard-httpdetail
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v27-home-classes
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
  * 【v26-listguard-httpdetail（2026-12-24 17:38 真机日志）】
@@ -379,8 +379,8 @@ public class Gaze extends Spider {
         java.io.InputStream in = null;
         try {
             c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-            c.setConnectTimeout(6000);
-            c.setReadTimeout(10000);
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(5000);
             // 用桌面 UA：首页的 HTML 结构是按桌面版验证过的
             c.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
@@ -1490,26 +1490,35 @@ public class Gaze extends Spider {
 
     @Override
     public String homeContent(boolean filter) throws Exception {
-        startCapWarmup();
+        long homeT0 = System.currentTimeMillis();
         JSONObject out = new JSONObject();
+        // v27：分类表先行且绝不被列表抓取堵住。旧版 home http 拿不到卡片时
+        // 同步 fetchList("")，会排在后台预热（v26 起逐个真实加载 5 个分类）
+        // 的 listSlot 队列后面，homeContent 长时间不返回，壳子分类标题出不来。
+        JSONArray classes = buildClasses();
+        out.put("class", classes);
+        out.put("filters", buildFilters());
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < classes.length(); i++) {
+            if (i > 0) names.append('/');
+            names.append(classes.optJSONObject(i).optString("type_name", ""));
+        }
+        dlog("home classes=" + classes.length() + " names=" + names);
+        startCapWarmup();
         try {
-            out.put("class", buildClasses());
-            out.put("filters", buildFilters());
             // 先走纯 HTTP：首页是服务端渲染的，不需要 CAP，也不受注入时序影响
             JSONArray cards = homeCards(false);
-            if (cards == null || cards.length() == 0) {
-                dlog("home -> webview");
-                ListCache c = listCaches.get("cn|");
-                String raw = (c != null && System.currentTimeMillis() - c.at < LIST_CACHE_MS)
-                        ? c.raw : fetchList("");
-                if (raw != null) listCaches.put("all|", new ListCache(raw, System.currentTimeMillis()));
-                cards = parseList(raw);
-            }
+            if (cards == null) cards = new JSONArray();
+            // 卡片为空也立即返回（分类表已就绪），列表由 categoryContent(all)
+            // 再走 WebView 抓，不在这里排队等预热。
             out.put("list", cards);
-            dlog("home items=" + cards.length());
+            dlog("home items=" + cards.length()
+                    + " cost=" + (System.currentTimeMillis() - homeT0) + "ms");
         } catch (Throwable t) {
             dlog("home err " + t);
             try {
+                if (!out.has("class")) out.put("class", buildClasses());
+                if (!out.has("filters")) out.put("filters", buildFilters());
                 out.put("list", new JSONArray());
             } catch (Exception ignored) {
             }
@@ -1757,7 +1766,8 @@ public class Gaze extends Spider {
         JSONObject f = new JSONObject();
         String[] tids = {"all", "cn", "movie", "tv", "bangumi", "cartoon"};
         for (String t : tids) {
-            try { f.put(t, groups); } catch (Exception ignored) { }
+            // 每 tid 一份深拷贝，避免同一 JSONArray 实例被多处引用
+            try { f.put(t, new JSONArray(groups.toString())); } catch (Exception ignored) { }
         }
         return f;
     }
