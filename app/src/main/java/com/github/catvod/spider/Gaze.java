@@ -29,7 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v27-home-classes
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v28-home-classes-520
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
  * 【v26-listguard-httpdetail（2026-12-24 17:38 真机日志）】
@@ -292,7 +292,7 @@ public class Gaze extends Spider {
     /** grabM3u8 的返回前缀：带它表示「整片直链」，不带就是 m3u8 明文。 */
     private static final String MP4_PREFIX = "mp4:";
 
-    private String base = DEFAULT_BASE;
+    private static volatile String base = DEFAULT_BASE; // v28: 静态，备用域名切换跨实例保留
     private Context appCtx;
     private Handler main;
 
@@ -1426,6 +1426,46 @@ public class Gaze extends Spider {
                 && System.currentTimeMillis() - c.at < LIST_CACHE_MS;
     }
 
+    /** 探活当前 base；5xx/不可达时依次试备用域名，通了就切（ext 自定义域名不切）。 */
+    private boolean probeBase() {
+        int code = httpCode(base + "/");
+        dlog("probe base=" + base + " code=" + code);
+        if (code > 0 && code < 500) return true;
+        String[] backups = {"https://gaze.host", "https://gaze.show",
+                "https://gaze.site", "https://gazes.top", "https://gazes.store"};
+        boolean known = DEFAULT_BASE.equals(base);
+        for (String b : backups) if (b.equals(base)) known = true;
+        if (!known) return false;
+        for (String b : backups) {
+            if (b.equals(base)) continue;
+            int c = httpCode(b + "/");
+            dlog("probe backup=" + b + " code=" + c);
+            if (c > 0 && c < 500) {
+                dlog("base switch " + base + " -> " + b);
+                base = b;
+                capWarmAt = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int httpCode(String url) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(2500);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestProperty("User-Agent", UA);
+            return c.getResponseCode();
+        } catch (Throwable t) {
+            return -1;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     private void startCapWarmup() {
         long now = System.currentTimeMillis();
         if (main == null || appCtx == null) return;
@@ -1442,6 +1482,12 @@ public class Gaze extends Spider {
                 long t0 = System.currentTimeMillis();
                 boolean ok = false;
                 try {
+                    // v28：站点 520（Cloudflare origin error）时快速失败，别占
+                    // listSlot 空等 20s 堵住后续；先探活，挂了自动试备用域名。
+                    if (!cacheFresh("cn|") && !probeBase()) {
+                        dlog("cap warmup skip site down base=" + base);
+                        return;
+                    }
                     String raw = cacheFresh("cn|") ? null : fetchList("?mform=2&mcountry=1", true);
                     if (raw != null && raw.indexOf("mlist") >= 0) {
                         long at = System.currentTimeMillis();
