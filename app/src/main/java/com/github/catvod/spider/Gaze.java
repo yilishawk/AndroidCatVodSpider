@@ -29,9 +29,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v21-probe
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v22-dom
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
+ * 【v22-dom：选集 DOM 兜底（2026-12-24 真机日志）】
+ *   CAP 已能过（challenge→redeem，分类 list ok），但新版播放页选集按钮不再带
+ *   [data-path]（SNAP dp=0），eps() 恒空、详情只剩 id。⇒ eps/click/rectOf 在
+ *   data-path 缺席时按按钮文本「第N集」合成 p=N-1（play id 仍 mid|p 不变）；
+ *   新增 dom() 解析线路按钮（默认/dytt 广告… N集）+ 标题/年份/地区/简介；
+ *   分类 cap redeem 后 capDone 快速判定、数据优先检查、少点少等；
+ *   首页后台预热 /filter?mform=2 先过 CAP 并缓存电视剧列表，点分类走快路径。
+ *
  * 【v21-probe：CAP 点击诊断（2026-12-02）】
  *   v20 已中和 guard、cap-widget 正常渲染，但 CAP 仍卡在「正在验证 0%/验证失败」，
  *   且站点叠了 CF jsd challenge（iframe）。本版只加诊断，不改点击/播放逻辑：
@@ -290,6 +298,12 @@ public class Gaze extends Spider {
     private final java.util.concurrent.ConcurrentHashMap<String, ListCache> listCaches =
             new java.util.concurrent.ConcurrentHashMap<String, ListCache>();
     private static final long LIST_CACHE_MS = 300000L;
+    /** v22 预热：首页异步过 CAP 的状态（跨 spider 实例共享，cookie 本就是应用级）。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean CAP_WARMING =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile long capWarmAt = 0;
+    private static volatile long capWarmTryAt = 0;
+    private static final long CAP_WARM_MS = 20 * 60 * 1000L;
 
     // ===================================================================
     // 首页的纯 HTTP 通道
@@ -672,7 +686,8 @@ public class Gaze extends Spider {
             "  if(of){ window.fetch=function(i,n){" +
             "    var u=(typeof i==='string')?i:((i&&i.url)||'');" +
             "    var p=of.apply(this,arguments);" +
-            "    try{ p.then(function(r){ if(u.indexOf('filter_movielist')>=0){ r.clone().text().then(pushList).catch(function(){}); }" +
+            "    try{ p.then(function(r){ if(u.indexOf('/event/cap/redeem')>=0){ g.capDone=1; }" +
+            "     else if(u.indexOf('filter_movielist')>=0){ r.clone().text().then(pushList).catch(function(){}); }" +
             "     else if(u.indexOf('_murl')>=0){ r.clone().text().then(pushMurl).catch(function(){}); } }).catch(function(){}); }catch(e){}" +
             "    return p; };" +
             "  }" +
@@ -682,7 +697,8 @@ public class Gaze extends Spider {
             "  XMLHttpRequest.prototype.open=function(m,u){ this.__u=String(u); return oo.apply(this,arguments); };" +
             "  XMLHttpRequest.prototype.send=function(b){" +
             "    var s=this;" +
-            "    s.addEventListener('load',function(){ try{ if((s.__u||'').indexOf('filter_movielist')>=0) pushList(s.responseText||'');" +
+            "    s.addEventListener('load',function(){ try{ if((s.__u||'').indexOf('/event/cap/redeem')>=0) g.capDone=1;" +
+            "     else if((s.__u||'').indexOf('filter_movielist')>=0) pushList(s.responseText||'');" +
             "     else if((s.__u||'').indexOf('_murl')>=0) pushMurl(s.responseText||''); }catch(e){} });" +
             "    return os.apply(this,arguments); };" +
             " }catch(e){}" +
@@ -735,10 +751,22 @@ public class Gaze extends Spider {
             "   bw:Math.round(r.width),bh:Math.round(r.height),bx:Math.round(r.x),by:Math.round(r.y)," +
             "   inview:(cy>=0&&cy<=innerHeight&&cx>=0&&cx<=innerWidth)?1:0,st:st}); };" +
             " N.list=function(){ return g.lists.length? g.lists[g.lists.length-1] : ''; };" +
+            " var txtOf=function(e){ return ((e&&e.textContent)||'').replace(/\\s+/g,' ').trim(); };" +
+            // v22：新版选集按钮无 [data-path]（SNAP dp=0），按按钮文本「第N集」兜底。
+            " var epBtns=function(){ var n=document.querySelectorAll('button,a,[role=button],li'); var seen={},o=[];" +
+            "  for(var i=0;i<n.length;i++){ var m=txtOf(n[i]).match(/^第\\s*(\\d+)\\s*集(?:\\s*\\d+P)?$/i); if(!m) continue;" +
+            "   var p=parseInt(m[1],10)-1; if(p<0||seen[p]) continue; seen[p]=1; o.push({e:n[i],p:p,t:'第'+(p+1)+'集'}); }" +
+            "  o.sort(function(a,b){ return a.p-b.p; }); return o; };" +
+            " var lineBtns=function(){ var n=document.querySelectorAll('button,a,[role=button],li'); var seen={},o=[];" +
+            "  for(var i=0;i<n.length;i++){ var t=txtOf(n[i]); if(/^第\\s*\\d+\\s*集/.test(t)) continue;" +
+            "   var m=t.match(/^(.+?)\\s*(\\d+)\\s*集$/); if(!m) continue; var nm=m[1].trim(); var c=parseInt(m[2],10);" +
+            "   if(!nm||c<=0||seen[nm]) continue; seen[nm]=1; o.push({name:nm,count:c}); } return o; };" +
+            " N.capDone=function(){ return g.capDone?1:0; };" +
             " N.eps=function(){" +
             "  var n=document.querySelectorAll('#g8f256a3e34dd0c56 [data-path]');" +
             "  if(!n.length) n=document.querySelectorAll('[data-path]');" +
             "  var o=[]; for(var i=0;i<n.length;i++){ var e=n[i]; o.push({p:e.getAttribute('data-path'),t:(e.textContent||'').trim()}); }" +
+            "  if(!o.length){ var b=epBtns(); for(var j=0;j<b.length;j++) o.push({p:String(b[j].p),t:b[j].t,s:'dom'}); }" +
             "  return JSON.stringify(o); };" +
             " N.click=function(p){" +
             "  var n=document.querySelectorAll('#g8f256a3e34dd0c56 [data-path]');" +
@@ -746,18 +774,39 @@ public class Gaze extends Spider {
             "  for(var i=0;i<n.length;i++){ if(n[i].getAttribute('data-path')===String(p)){" +
             "    var e=n[i]; ['mousedown','mouseup','click'].forEach(function(t){ try{ e.dispatchEvent(new MouseEvent(t,{bubbles:true,composed:true})); }catch(x){} });" +
             "    try{ e.click(); }catch(x){} return 'ok'; } }" +
+            "  var b=epBtns(); for(var j=0;j<b.length;j++){ if(b[j].p===parseInt(p,10)){" +
+            "    var e2=b[j].e; ['mousedown','mouseup','click'].forEach(function(t){ try{ e2.dispatchEvent(new MouseEvent(t,{bubbles:true,composed:true})); }catch(x){} });" +
+            "    try{ e2.click(); }catch(x){} return 'ok-dom'; } }" +
             "  return 'not-found'; };" +
-            // 选集按钮的中心坐标（CSS px）+ 视口尺寸。
-            // 合成 click 万一被页面忽略（有些站也校验 isTrusted），Java 可以拿这个坐标
-            // 用 WebView.dispatchTouchEvent 补一次真实触摸 —— 和过 CAP 用的是同一套。
             " N.rectOf=function(p){" +
             "  var n=document.querySelectorAll('#g8f256a3e34dd0c56 [data-path]');" +
             "  if(!n.length) n=document.querySelectorAll('[data-path]');" +
-            "  for(var i=0;i<n.length;i++){ if(n[i].getAttribute('data-path')===String(p)){" +
-            "    var e=n[i]; try{ e.scrollIntoView({block:'center'}); }catch(x){}" +
-            "    var r=e.getBoundingClientRect(); if(!r||r.width<=0||r.height<=0) return '';" +
-            "    return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2,w:innerWidth,h:innerHeight}); } }" +
-            "  return ''; };" +
+            "  var el=null;" +
+            "  for(var i=0;i<n.length;i++){ if(n[i].getAttribute('data-path')===String(p)){ el=n[i]; break; } }" +
+            "  if(!el){ var b=epBtns(); for(var j=0;j<b.length;j++){ if(b[j].p===parseInt(p,10)){ el=b[j].e; break; } } }" +
+            "  if(!el) return '';" +
+            "  try{ el.scrollIntoView({block:'center'}); }catch(x){}" +
+            "  var r=el.getBoundingClientRect(); if(!r||r.width<=0||r.height<=0) return '';" +
+            "  return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2,w:innerWidth,h:innerHeight}); };" +
+            // v22：详情 DOM 兜底——线路/标题/年份/地区/简介（与 SNAP txt 同源字段）
+            " N.dom=function(){ var o={lines:lineBtns(),eps:epBtns().length};" +
+            "  try{ var t=document.title||''; var k=t.indexOf(' 在线播放'); if(k>0) t=t.slice(0,k);" +
+            "   k=t.indexOf(' - IMDb'); if(k>0) t=t.slice(0,k); o.t=t.trim(); }catch(e){}" +
+            "  try{ var m=document.querySelector('meta[property=\"og:image\"]'); o.p=m?m.content:''; }catch(e){}" +
+            "  try{ var raw=(document.body&&document.body.innerText)||'';" +
+            "   var ls=raw.split(/\\n+/).map(function(x){ return x.trim(); }).filter(function(x){ return x; });" +
+            "   var idx=-1; for(var i=ls.length-1;i>=0;i--){ if(ls[i]===o.t){ idx=i; break; } }" +
+            "   var tail=idx>=0?ls.slice(idx+1,idx+40):ls.slice(0,40);" +
+            "   var areas=['中国大陆','中国香港','中国台湾','美国','日本','韩国','英国','法国','德国','意大利','西班牙','印度','泰国','俄罗斯','加拿大','澳大利亚','其他'];" +
+            "   var tags=[];" +
+            "   for(var j=0;j<tail.length;j++){ var x=tail[j];" +
+            "    if(!o.year&&/^(19|20)\\d\\d$/.test(x)) o.year=x;" +
+            "    else if(!o.area&&areas.indexOf(x)>=0) o.area=x;" +
+            "    else if(x.length>=20&&x.indexOf('豆瓣')<0&&x.indexOf('分享')<0&&!/^第\\s*\\d+\\s*集/.test(x)){" +
+            "     if(!o.content||x.length>o.content.length) o.content=x; }" +
+            "    else if(x.length<=6&&x.indexOf('豆瓣')<0&&x.indexOf('IMDb')<0&&tags.indexOf(x)<0) tags.push(x); }" +
+            "   o.type=tags.slice(0,6).join(' '); }catch(e){}" +
+            "  return JSON.stringify(o); };" +
             " N.meta=function(){" +
             "  var m=document.querySelector('meta[property=\"og:image\"]');" +
             "  return JSON.stringify({t:document.title||'',p:m?m.content:''}); };" +
@@ -827,6 +876,7 @@ public class Gaze extends Spider {
     //   JS 的合成点击只留作老版本 cap.js 的退路。
     // ===================================================================
     private String capTick() {
+        if ("1".equals(g("capDone()", 800))) return "done";
         Slot s = cur();
         String rect = g("rect()", 1500);
         if (rect != null && rect.length() > 8) {
@@ -1166,6 +1216,7 @@ public class Gaze extends Spider {
     // ===================================================================
     // v18：用独立的 listSlot，与 playSlot 并行——列表不再排在播放器后面等锁。
     private String fetchList(String query) {
+        if (CAP_WARMING.get()) dlog("list wait warmup query=" + query);
         synchronized (listSlot) {
             Slot prev = CUR.get();
             CUR.set(listSlot);
@@ -1183,26 +1234,33 @@ public class Gaze extends Spider {
         long deadline = System.currentTimeMillis() + LIST_BUDGET_MS;
         int round = 0;
         boolean reloaded = false;
+        int doneRounds = 0;
         while (System.currentTimeMillis() < deadline) {
             round++;
             if (round == 1 || round % 3 == 0) ensureHook();
-            String cap = capTick();
+            // 数据优先：list 已到就别再点 CAP（redeem 后 widget 还在，点了纯浪费轮次）
             String list = g("list()", 2500);
             if (list == null) list = "";
             if (list.indexOf("mlist") >= 0) {
-                dlog("list ok " + query + " round=" + round + " cap=" + cap + " len=" + list.length());
+                dlog("list ok " + query + " round=" + round + " len=" + list.length());
                 return list;
             }
+            String cap = capTick();
             if (round == 1) dlog("list wait " + query + " cap=" + cap);
-            // cap-widget 没渲染出来（站点偶尔给「页面暂时不可用」）→ 重载一次，
-            // 否则后面十几秒都在点空气。只重载一次，别把预算耗在刷新上。
-            if (!reloaded && round >= 4 && "no-widget".equals(cap)) {
+            if ("done".equals(cap)) doneRounds++;
+            // cap-widget 没渲染出来（站点偶尔给「页面暂时不可用」）→ 重载一次；
+            // CAP 已 redeem 但 list 没被 hook 抓到（请求发在 hook 装好前）→ 给一轮宽限后重载，
+            // 不再像 v21 那样 redeem 后还连点三轮、等到 round>=4 才重载。
+            boolean warmed = capWarmAt > 0
+                    && System.currentTimeMillis() - capWarmAt < CAP_WARM_MS;
+            if (!reloaded && ((round >= (warmed ? 2 : 4) && "no-widget".equals(cap))
+                    || doneRounds >= 2)) {
                 reloaded = true;
-                dlog("list reload " + query);
+                dlog("list reload " + query + " cap=" + cap);
                 load(url, PAGE_READY_MS);
                 continue;
             }
-            sleep(900);
+            sleep(500);
         }
         dlog("list timeout " + query + " round=" + round);
         snap("list-timeout");
@@ -1221,8 +1279,43 @@ public class Gaze extends Spider {
     // ===================================================================
     // homeContent / categoryContent
     // ===================================================================
+    /** 首页后台预热：异步加载分类页过 CAP（复用 fetchList/capTap），不阻塞 homeContent。
+     *  预热电视剧列表并缓存——点电视剧直接命中缓存，点其他分类也已免 CAP 走快路径。
+     *  与用户点分类并发时共用 listSlot 锁排队，不串台、不重复过验证。 */
+    private void startCapWarmup() {
+        long now = System.currentTimeMillis();
+        if (main == null || appCtx == null) return;
+        if (capWarmAt > 0 && now - capWarmAt < CAP_WARM_MS) return;
+        if (now - capWarmTryAt < 60000L) return;
+        if (!CAP_WARMING.compareAndSet(false, true)) return;
+        capWarmTryAt = now;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long t0 = System.currentTimeMillis();
+                boolean ok = false;
+                try {
+                    String raw = fetchList("?mform=2");
+                    if (raw != null && raw.indexOf("mlist") >= 0) {
+                        listCaches.put("tv|", new ListCache(raw, System.currentTimeMillis()));
+                        capWarmAt = System.currentTimeMillis();
+                        ok = true;
+                    }
+                } catch (Throwable th) {
+                    dlog("cap warmup err " + th);
+                } finally {
+                    CAP_WARMING.set(false);
+                    dlog("cap warmup cost=" + (System.currentTimeMillis() - t0) + "ms ok=" + ok);
+                }
+            }
+        }, "gaze-cap-warmup");
+        t.setDaemon(true);
+        t.start();
+    }
+
     @Override
     public String homeContent(boolean filter) throws Exception {
+        startCapWarmup();
         JSONObject out = new JSONObject();
         try {
             out.put("class", buildClasses());
@@ -1231,7 +1324,9 @@ public class Gaze extends Spider {
             JSONArray cards = homeCards(false);
             if (cards == null || cards.length() == 0) {
                 dlog("home -> webview");
-                String raw = fetchList("");
+                ListCache c = listCaches.get("tv|");
+                String raw = (c != null && System.currentTimeMillis() - c.at < LIST_CACHE_MS)
+                        ? c.raw : fetchList("");
                 if (raw != null) listCaches.put("all|", new ListCache(raw, System.currentTimeMillis()));
                 cards = parseList(raw);
             }
@@ -1548,8 +1643,8 @@ public class Gaze extends Spider {
             while (System.currentTimeMillis() < deadline) {
                 round++;
                 if (round == 1 || round % 3 == 0) ensureHook();
-                String cap = capTick();
                 String raw = g("eps()", 2500);
+                String cap = (raw != null && raw.length() > 4) ? "eps" : capTick();
                 // CAP 组件没渲染出来、选集也没出来 → 原地等没用，重载一次
                 if (!reloaded && round >= 5 && "no-widget".equals(cap)
                         && (raw == null || raw.length() <= 4)) {
@@ -1565,15 +1660,35 @@ public class Gaze extends Spider {
                         JSONArray a = new JSONArray(raw);
                         if (a.length() > 0) {
                             eps = a;
-                            meta = g("meta()", 2000);
-                            dlog("detail eps=" + a.length() + " round=" + round);
                             break;
                         }
                     } catch (Exception ignored) {
                     }
                 }
-                sleep(900);
+                sleep(500);
             }
+            // meta/dom 无条件取：eps 为空时标题也不能退化成 id（v21 只在 eps 成功时取 meta）
+            meta = g("meta()", 2000);
+            JSONObject dom = jsonOf(g("dom()", 2500));
+            JSONArray domLines = dom == null ? null : dom.optJSONArray("lines");
+            if ((eps == null || eps.length() == 0) && dom != null && dom.optInt("eps", 0) > 0) {
+                eps = new JSONArray();
+                for (int i = 0; i < dom.optInt("eps", 0); i++) {
+                    JSONObject e = new JSONObject();
+                    e.put("p", String.valueOf(i));
+                    e.put("t", "第" + (i + 1) + "集");
+                    e.put("s", "dom");
+                    eps.put(e);
+                }
+            }
+            String epsSource = "none";
+            if (eps != null && eps.length() > 0) {
+                JSONObject first = eps.optJSONObject(0);
+                epsSource = (first != null && "dom".equals(first.optString("s", ""))) ? "dom" : "eps";
+            }
+            dlog("detail eps source=" + epsSource
+                    + " lines=" + (domLines == null ? 0 : domLines.length())
+                    + " eps=" + (eps == null ? 0 : eps.length()) + " round=" + round);
             JSONObject v = new JSONObject();
             v.put("vod_id", mid);
             String name = mid;
@@ -1581,17 +1696,27 @@ public class Gaze extends Spider {
             JSONObject m = jsonOf(meta);
             if (m != null) {
                 String t = m.optString("t", "");
-                // "光阴之外 在线播放 - 注视影视" / "光阴之外 在线播放-注视影视"
                 int k = t.indexOf(" 在线播放");
                 if (k > 0) t = t.substring(0, k);
-                if (!t.isEmpty()) name = t.trim();
+                k = t.indexOf(" - IMDb");
+                if (k > 0) t = t.substring(0, k);
+                if (!t.trim().isEmpty()) name = t.trim();
                 pic = m.optString("p", "");
+            }
+            if (dom != null) {
+                if (mid.equals(name) && !dom.optString("t", "").trim().isEmpty())
+                    name = dom.optString("t", "").trim();
+                if (pic.isEmpty()) pic = dom.optString("p", "");
             }
             v.put("vod_name", name);
             v.put("vod_pic", pic);
-            v.put("vod_content", "");
+            v.put("vod_content", dom == null ? "" : dom.optString("content", ""));
+            if (dom != null) {
+                if (!dom.optString("year", "").isEmpty()) v.put("vod_year", dom.optString("year", ""));
+                if (!dom.optString("area", "").isEmpty()) v.put("vod_area", dom.optString("area", ""));
+                if (!dom.optString("type", "").isEmpty()) v.put("type_name", dom.optString("type", ""));
+            }
             if (eps != null && eps.length() > 0) {
-                // [data-path] 是倒序渲染的（path=47 显示"第48集"），按 path 升序还原
                 String[] names = new String[eps.length()];
                 int maxPath = -1;
                 for (int i = 0; i < eps.length(); i++) {
@@ -1607,18 +1732,48 @@ public class Gaze extends Spider {
                     names[p] = e.optString("t", "");
                     if (p > maxPath) maxPath = p;
                 }
-                StringBuilder sb = new StringBuilder();
-                int count = 0;
-                for (int p = 0; p <= maxPath; p++) {
-                    String n = names[p];
-                    if (n == null || n.isEmpty()) n = "第" + (p + 1) + "集";
-                    if (count > 0) sb.append('#');
-                    sb.append(n).append('$').append(mid).append('|').append(p);
-                    count++;
+                int count = maxPath + 1;
+                if (domLines != null && domLines.length() > 0) {
+                    // 线路组：play id 仍 mid|p（与 playerContent 约定一致，不改播放链路）；
+                    // 各组集数按线路按钮的 N集，集名用当前页选集名、缺位合成「第N集」。
+                    StringBuilder froms = new StringBuilder();
+                    StringBuilder groups = new StringBuilder();
+                    int maxCount = count;
+                    for (int li = 0; li < domLines.length(); li++) {
+                        JSONObject ln = domLines.optJSONObject(li);
+                        if (ln == null) continue;
+                        String lname = ln.optString("name", "").replace("$", "").replace("#", "").trim();
+                        int lc = ln.optInt("count", count);
+                        if (lname.isEmpty() || lc <= 0) continue;
+                        if (lc > maxCount) maxCount = lc;
+                        if (froms.length() > 0) { froms.append("$$$"); groups.append("$$$"); }
+                        froms.append(lname);
+                        for (int p = 0; p < lc; p++) {
+                            String n = p < names.length ? names[p] : null;
+                            if (n == null || n.isEmpty()) n = "第" + (p + 1) + "集";
+                            n = n.replace("$", "").replace("#", "").trim();
+                            if (p > 0) groups.append('#');
+                            groups.append(n).append('$').append(mid).append('|').append(p);
+                        }
+                    }
+                    if (froms.length() > 0) {
+                        v.put("vod_play_from", froms.toString());
+                        v.put("vod_play_url", groups.toString());
+                        v.put("vod_remarks", "共 " + maxCount + " 集");
+                    }
                 }
-                v.put("vod_play_from", "gaze");
-                v.put("vod_play_url", sb.toString());
-                v.put("vod_remarks", "共 " + count + " 集");
+                if (!v.has("vod_play_url")) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int p = 0; p <= maxPath; p++) {
+                        String n = names[p];
+                        if (n == null || n.isEmpty()) n = "第" + (p + 1) + "集";
+                        if (p > 0) sb.append('#');
+                        sb.append(n).append('$').append(mid).append('|').append(p);
+                    }
+                    v.put("vod_play_from", "gaze");
+                    v.put("vod_play_url", sb.toString());
+                    v.put("vod_remarks", "共 " + count + " 集");
+                }
             } else {
                 v.put("vod_remarks", "未取到集数（CAP 未过或页面结构变化）");
                 snap("detail-empty mid=" + mid);
