@@ -205,9 +205,10 @@ public class YspLive {
             if ("manifest".equals(type)) return manifest(params.get("ref"));
             if ("seg".equals(type)) return segment(params);
             return error(400, "unknown type");
-        } catch (Exception e) {
-            SpiderDebug.log("[YSP] proxy failed type=" + type + " err=" + e.getMessage());
-            return error(500, e.getMessage() == null ? "ysp failed" : e.getMessage());
+        } catch (Throwable e) {
+            SpiderDebug.log("[YSP] proxy failed type=" + type + " err=" + e.getClass().getName() + ": " + e.getMessage()
+                    + (e.getCause() != null ? " cause=" + e.getCause().getClass().getName() + ": " + e.getCause().getMessage() : ""));
+            return error(500, "ysp failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
     }
 
@@ -579,10 +580,13 @@ public class YspLive {
         String preferred = LAST_HOST.get(def.ref());
         if (preferred == null) return urls;
         List<String> sorted = new ArrayList<>(urls);
-        Collections.sort(sorted, (a, b) -> {
-            boolean aPref = preferred.equals(YspHttp.hostOf(a));
-            boolean bPref = preferred.equals(YspHttp.hostOf(b));
-            return Boolean.compare(bPref, aPref);
+        Collections.sort(sorted, new java.util.Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                boolean aPref = preferred.equals(YspHttp.hostOf(a));
+                boolean bPref = preferred.equals(YspHttp.hostOf(b));
+                return Boolean.compare(bPref, aPref);
+            }
         });
         return sorted;
     }

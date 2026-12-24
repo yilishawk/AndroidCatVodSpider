@@ -27,10 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.OAEPParameterSpec;
-import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
-import java.security.spec.MGF1ParameterSpec;
 
 /**
  * 央视频投屏源设备协议，移植自 ysp 的 YspCastClient.kt。
@@ -296,7 +293,14 @@ class YspCast {
             JSONObject v = videos.optJSONObject(i);
             if (v != null && !v.optString("url", "").isEmpty()) candidates.add(v);
         }
-        Collections.sort(candidates, Comparator.comparingInt(v -> "36p".equals(v.optString("rate")) ? 0 : 1));
+        Collections.sort(candidates, new Comparator<JSONObject>() {
+            @Override
+            public int compare(JSONObject a, JSONObject b) {
+                int ra = "36p".equals(a.optString("rate")) ? 0 : 1;
+                int rb = "36p".equals(b.optString("rate")) ? 0 : 1;
+                return Integer.compare(ra, rb);
+            }
+        });
         String liveUrl = null;
         for (JSONObject v : candidates) {
             String url = v.optString("url");
@@ -570,9 +574,10 @@ class YspCast {
         byte[] keyBytes = Base64.decode(RSA_PUBLIC_KEY_B64, Base64.DEFAULT);
         java.security.PublicKey publicKey = KeyFactory.getInstance("RSA")
                 .generatePublic(new X509EncodedKeySpec(keyBytes));
+        // 不用 OAEPParameterSpec/MGF1ParameterSpec（API 26+，Android 6 类加载即 Error）；
+        // transformation 名已指定 OAEP SHA-256 + MGF1，与原参数等价
         Cipher cipher = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
-        cipher.init(Cipher.ENCRYPT_MODE, publicKey,
-                new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT));
+        cipher.init(Cipher.ENCRYPT_MODE, publicKey);
         return Base64.encodeToString(cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
     }
 

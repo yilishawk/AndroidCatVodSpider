@@ -60,11 +60,14 @@ class YspHttp {
         DISPATCHER.setMaxRequestsPerHost(6);
     }
 
-    private static final Dns IPV4_DNS = hostname -> {
-        List<InetAddress> all = Dns.SYSTEM.lookup(hostname);
-        List<InetAddress> v4 = new ArrayList<>();
-        for (InetAddress addr : all) if (addr instanceof Inet4Address) v4.add(addr);
-        return v4.isEmpty() ? all : v4;
+    private static final Dns IPV4_DNS = new Dns() {
+        @Override
+        public List<InetAddress> lookup(String hostname) throws UnknownHostException {
+            List<InetAddress> all = Dns.SYSTEM.lookup(hostname);
+            List<InetAddress> v4 = new ArrayList<>();
+            for (InetAddress addr : all) if (addr instanceof Inet4Address) v4.add(addr);
+            return v4.isEmpty() ? all : v4;
+        }
     };
 
     private static OkHttpClient client(boolean cctv, long timeoutMs, final String pinnedIp) {
@@ -79,7 +82,12 @@ class YspHttp {
         if (cctv) {
             builder.protocols(Collections.singletonList(Protocol.HTTP_1_1));
             if (pinnedIp != null) {
-                builder.dns(hostname -> Collections.singletonList(InetAddress.getByName(pinnedIp)));
+                builder.dns(new Dns() {
+                    @Override
+                    public List<InetAddress> lookup(String hostname) throws UnknownHostException {
+                        return Collections.singletonList(InetAddress.getByName(pinnedIp));
+                    }
+                });
             } else {
                 builder.dns(IPV4_DNS);
             }

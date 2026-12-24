@@ -95,9 +95,11 @@ public class Proxy {
                 Object[] result = YspLive.proxy(params);
                 if (result == null) return errorResponse(400, "Unknown type: " + params.get("type"));
                 return result;
-            } catch (Exception e) {
-                SpiderDebug.log("proxy entry do=ysp failed: " + e.getMessage());
-                return errorResponse(500, e.getMessage());
+            } catch (Throwable e) {
+                // Error（类加载/方法缺失等）也要打出来，否则壳子只回裸 500 无从定位
+                SpiderDebug.log("proxy entry do=ysp failed: " + e.getClass().getName() + ": " + e.getMessage()
+                        + (e.getCause() != null ? " cause=" + e.getCause().getClass().getName() + ": " + e.getCause().getMessage() : ""));
+                return errorResponse(500, "ysp failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         }
         log("📨 [Proxy] 收到请求: " + params);
