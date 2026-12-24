@@ -416,7 +416,7 @@ public class GuaZi extends Spider {
             JSONObject vi = ((JSONObject) infoObj).optJSONObject("vodInfo");
             if (vi != null) {
                 vod.setVodName(vi.optString("vod_name"));
-                vod.setVodPic(vi.optString("vod_pic"));
+                vod.setVodPic(pic(vi.optString("vod_pic")));
                 vod.setVodActor(vi.optString("vod_actor"));
                 vod.setVodDirector(vi.optString("vod_director"));
                 vod.setVodContent(vi.optString("vod_use_content"));
@@ -509,11 +509,19 @@ public class GuaZi extends Spider {
 
     // ==================== 工具 ====================
 
+    /** 图片走 wsrv.nl 代理：原图域名 images.67c6c7a.com 的 DNS 常被污染到 Facebook IP，
+     *  由代理端拉取原图可绕开本地 DNS 污染。仅对 http(s) 直链包装，空值保持空。 */
+    private static String pic(String url) {
+        if (TextUtils.isEmpty(url)) return "";
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return url;
+        return "https://images.weserv.nl/?url=" + url;
+    }
+
     private Vod toVod(JSONObject o) {
         Vod v = new Vod();
         v.setVodId(o.optString("vod_id"));
         v.setVodName(o.optString("vod_name"));
-        v.setVodPic(o.optString("vod_pic"));
+        v.setVodPic(pic(o.optString("vod_pic")));
         v.setVodRemarks(o.optString("new_continue"));
         v.setVodYear(o.optString("vod_year"));
         v.setVodArea(o.optString("vod_area"));
@@ -525,7 +533,7 @@ public class GuaZi extends Spider {
         try {
             j.put("vod_id", o.optString("vod_id"));
             j.put("vod_name", o.optString("vod_name"));
-            j.put("vod_pic", o.optString("vod_pic"));
+            j.put("vod_pic", pic(o.optString("vod_pic")));
             j.put("vod_remarks", o.optString("new_continue"));
             j.put("vod_year", o.optString("vod_year"));
             j.put("vod_area", o.optString("vod_area"));
