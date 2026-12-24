@@ -29,7 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v28-home-classes-520
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v29-detail-warmup
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
  * 【v26-listguard-httpdetail（2026-12-24 17:38 真机日志）】
@@ -1374,6 +1374,7 @@ public class Gaze extends Spider {
             long now = System.currentTimeMillis();
             if ("done".equals(cap)) {
                 if (doneSince == 0) doneSince = now;
+                capWarmAt = now; // v29: redeem 已证明 CAP 过了，后续走热预算
             } else {
                 doneSince = 0;
             }
@@ -1395,6 +1396,12 @@ public class Gaze extends Spider {
                 loadAt = System.currentTimeMillis();
                 doneSince = 0;
                 continue;
+            }
+            // v29: CAP 已 redeem、已重载、仍抓不到 list（hook 时序）→ 提前放行，
+            // 不占满 20s；capWarmAt 已标记，用户点分类走热路径约 1s 出。
+            if (reloaded && capWarmAt >= t0 && now - loadAt > 6000) {
+                dlog("list cap-proven giveup " + query + " cost=" + (now - t0) + "ms");
+                return null;
             }
             sleep(250);
         }
@@ -1495,6 +1502,8 @@ public class Gaze extends Spider {
                         listCaches.put("tv|&mcountry=1", new ListCache(raw, at));
                         capWarmAt = System.currentTimeMillis();
                         ok = true;
+                    } else if (capWarmAt > 0 && System.currentTimeMillis() - capWarmAt < CAP_WARM_MS) {
+                        ok = true; // v29: CAP 已 redeem 只是 list 没抓到，预热目的已达
                     } else if (cacheFresh("cn|")) {
                         ok = true; // 国产缓存还在（15 分钟内成功过），CAP 视为已热
                         capWarmAt = System.currentTimeMillis();
@@ -1553,7 +1562,20 @@ public class Gaze extends Spider {
         startCapWarmup();
         try {
             // 先走纯 HTTP：首页是服务端渲染的，不需要 CAP，也不受注入时序影响
-            JSONArray cards = homeCards(false);
+            // v29: 首页卡片给 1.5s 预算，DNS/520 抖动时标题先显示，
+            // 卡片后台继续抓并填静态缓存，下次进入即有。
+            JSONArray cards = null;
+            if (httpAll != null && System.currentTimeMillis() - httpAllAt < 900000L) {
+                cards = httpAll;
+            } else {
+                final JSONArray[] box = new JSONArray[1];
+                Thread ht = new Thread(new Runnable() {
+                    @Override public void run() { box[0] = homeCards(false); }
+                }, "gaze-home-http");
+                ht.setDaemon(true); ht.start();
+                try { ht.join(1500); } catch (InterruptedException ignored) { }
+                cards = box[0] != null ? box[0] : httpAll;
+            }
             if (cards == null) cards = new JSONArray();
             // 卡片为空也立即返回（分类表已就绪），列表由 categoryContent(all)
             // 再走 WebView 抓，不在这里排队等预热。
@@ -1879,7 +1901,9 @@ public class Gaze extends Spider {
      *  HTML 里的选集/线路/meta（与 SNAP txt、dom() 同源文本）。成功返回
      *  {eps,dom,meta}，详情可 <1~2s 返回且不占 playSlot 页面；拿不到选集
      *  （cap 页/结构变化）返回 null，调用方回退 WebView 原路。 */
+    private static volatile boolean httpDetailDead = false; // v29: SSR 无选集探一次即禁用
     private JSONObject httpDetail(String mid) {
+        if (httpDetailDead) return null;
         long t0 = System.currentTimeMillis();
         String cookie = "";
         try {
@@ -1974,7 +1998,7 @@ public class Gaze extends Spider {
             dlog("detail http mid=" + mid + " cost=" + (System.currentTimeMillis() - t0)
                     + "ms cookie=" + (!cookie.isEmpty()) + " len=" + html.length()
                     + " eps=" + epSet.size() + " lines=" + domLines.length());
-            if (epSet.isEmpty()) return null;
+            if (epSet.isEmpty()) { httpDetailDead = true; dlog("detail http disabled eps=0"); return null; }
             JSONArray eps = new JSONArray();
             for (Integer ep : epSet) {
                 JSONObject e = new JSONObject();
@@ -2102,11 +2126,11 @@ public class Gaze extends Spider {
                 out.put("list", list);
                 return out.toString();
             }
-            long loadAt = detT0;
+            long loadAt = System.currentTimeMillis(); // v29: 不含 httpDetail 耗时
             ensureHook();
             // v25：cap 热时详情异常上限 14s 快速返回 meta 兜底，不等满 22s
             boolean detWarm = capWarmAt > 0 && detT0 - capWarmAt < CAP_WARM_MS;
-            long deadline = detT0 + (detWarm ? 14000L : DETAIL_BUDGET_MS);
+            long deadline = loadAt + (detWarm ? 14000L : DETAIL_BUDGET_MS);
             boolean reloaded = false;
             // v24：不等 onPageFinished，轮询选集一出立即走；path 先对上防串台
             // （慢机/SPA 下 DOM 可能还是上一部片子的）。
@@ -2120,7 +2144,7 @@ public class Gaze extends Spider {
                 long now = System.currentTimeMillis();
                 // 页面一直切不过去 / CAP 组件没渲染且选集也没出来 → 重载一次
                 // （时间判定：异步加载后轮次跑得快，旧 round>=5 会误重载）
-                if (!reloaded && (( !pathOk && now - loadAt > 6000)
+                if (!reloaded && (( !pathOk && now - loadAt > 10000)
                         || (pathOk && "no-widget".equals(cap)
                                 && (raw == null || raw.length() <= 4)
                                 && now - loadAt > 7000))) {
