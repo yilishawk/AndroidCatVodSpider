@@ -29,7 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v22-dom
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v23-cn-search
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
  * 【v22-dom：选集 DOM 兜底（2026-12-24 真机日志）】
@@ -39,6 +39,14 @@ import java.util.concurrent.TimeUnit;
  *   新增 dom() 解析线路按钮（默认/dytt 广告… N集）+ 标题/年份/地区/简介；
  *   分类 cap redeem 后 capDone 快速判定、数据优先检查、少点少等；
  *   首页后台预热 /filter?mform=2 先过 CAP 并缓存电视剧列表，点分类走快路径。
+ *
+ * 【v23-cn-search：国产预热 + 搜索修复（2026-12-24）】
+ *   预热改走国产链接 /filter?mform=2&mcountry=1 并新增「国产剧」分类（tid=cn，
+ *   同 query），预热缓存 cn| 与 tv|&mcountry=1 两键，点国产直接命中；
+ *   搜索不再返回占位：WebView 加载 /filter?search={编码} 让站点 JS 自己
+ *   算 proof 发 filter_movielist，复用 list 同款提取（改 body 硬凑 proof 会 419）；
+ *   播放 blob 已在 WebView 内播放但 murl/m3u8 始终抓不到时提前回退，不再
+ *   两轮 grab 空等约 60s。
  *
  * 【v21-probe：CAP 点击诊断（2026-12-02）】
  *   v20 已中和 guard、cap-widget 正常渲染，但 CAP 仍卡在「正在验证 0%/验证失败」，
@@ -303,6 +311,8 @@ public class Gaze extends Spider {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static volatile long capWarmAt = 0;
     private static volatile long capWarmTryAt = 0;
+    /** grab 判定 blob 已播但抓不到直链时置位，playerContent 据此跳过第二轮空等。 */
+    private static volatile boolean lastGrabBlobPlaying = false;
     private static final long CAP_WARM_MS = 20 * 60 * 1000L;
 
     // ===================================================================
@@ -522,6 +532,7 @@ public class Gaze extends Spider {
     /** tid → 首页卡片上的分类标签。 */
     private static String catNameOf(String tid) {
         if ("movie".equals(tid)) return "电影";
+        if ("cn".equals(tid)) return "电视剧";
         if ("tv".equals(tid)) return "电视剧";
         if ("bangumi".equals(tid)) return "番剧";
         if ("cartoon".equals(tid)) return "国漫";
@@ -1270,6 +1281,7 @@ public class Gaze extends Spider {
     /** tid → 站点 filter 页的 query。只映射实测过的取值，没验证过的一律不瞎编。 */
     private static String mformOf(String tid) {
         if ("movie".equals(tid)) return "?mform=1";
+        if ("cn".equals(tid)) return "?mform=2&mcountry=1";
         if ("tv".equals(tid)) return "?mform=2";
         if ("bangumi".equals(tid)) return "?mform=bangumi";
         if ("cartoon".equals(tid)) return "?mform=chinese_cartoon";
@@ -1280,7 +1292,7 @@ public class Gaze extends Spider {
     // homeContent / categoryContent
     // ===================================================================
     /** 首页后台预热：异步加载分类页过 CAP（复用 fetchList/capTap），不阻塞 homeContent。
-     *  预热电视剧列表并缓存——点电视剧直接命中缓存，点其他分类也已免 CAP 走快路径。
+     *  预热国产剧列表并缓存——点国产剧直接命中缓存，点其他分类也已免 CAP 走快路径。
      *  与用户点分类并发时共用 listSlot 锁排队，不串台、不重复过验证。 */
     private void startCapWarmup() {
         long now = System.currentTimeMillis();
@@ -1295,9 +1307,11 @@ public class Gaze extends Spider {
                 long t0 = System.currentTimeMillis();
                 boolean ok = false;
                 try {
-                    String raw = fetchList("?mform=2");
+                    String raw = fetchList("?mform=2&mcountry=1");
                     if (raw != null && raw.indexOf("mlist") >= 0) {
-                        listCaches.put("tv|", new ListCache(raw, System.currentTimeMillis()));
+                        long at = System.currentTimeMillis();
+                        listCaches.put("cn|", new ListCache(raw, at));
+                        listCaches.put("tv|&mcountry=1", new ListCache(raw, at));
                         capWarmAt = System.currentTimeMillis();
                         ok = true;
                     }
@@ -1305,7 +1319,8 @@ public class Gaze extends Spider {
                     dlog("cap warmup err " + th);
                 } finally {
                     CAP_WARMING.set(false);
-                    dlog("cap warmup cost=" + (System.currentTimeMillis() - t0) + "ms ok=" + ok);
+                    dlog("cap warmup target=?mform=2&mcountry=1 cost="
+                            + (System.currentTimeMillis() - t0) + "ms ok=" + ok);
                 }
             }
         }, "gaze-cap-warmup");
@@ -1324,7 +1339,7 @@ public class Gaze extends Spider {
             JSONArray cards = homeCards(false);
             if (cards == null || cards.length() == 0) {
                 dlog("home -> webview");
-                ListCache c = listCaches.get("tv|");
+                ListCache c = listCaches.get("cn|");
                 String raw = (c != null && System.currentTimeMillis() - c.at < LIST_CACHE_MS)
                         ? c.raw : fetchList("");
                 if (raw != null) listCaches.put("all|", new ListCache(raw, System.currentTimeMillis()));
@@ -1359,7 +1374,7 @@ public class Gaze extends Spider {
                 out.put("list", new JSONArray());
                 return out.toString();
             }
-            String fq = filterQuery(extend);
+            String fq = filterQuery(extend, t);
             String cacheKey = t + "|" + fq;
             JSONArray list = null;
             int total = 0;
@@ -1426,17 +1441,61 @@ public class Gaze extends Spider {
 
     @Override
     public String searchContent(String key, boolean quick) throws Exception {
-        // 搜索参数 title= 会改变 body，proof header 不匹配 → 419。
-        // 不拿首页数据冒充搜索结果（那会误导），直接说明。
-        JSONObject v = new JSONObject();
-        v.put("vod_id", "__gaze_no_search__");
-        v.put("vod_name", "[GAZE] 搜索不可用");
-        v.put("vod_pic", "");
-        v.put("vod_remarks", "站点的 proof 签名与请求体绑定，改 title 会被 419 拒绝；请用分类浏览");
-        JSONArray arr = new JSONArray();
-        arr.put(v);
+        return searchContent(key, quick, "1");
+    }
+
+    @Override
+    public String searchContent(String key, boolean quick, String pg) throws Exception {
         JSONObject out = new JSONObject();
-        out.put("list", arr);
+        long t0 = System.currentTimeMillis();
+        try {
+            String k = key == null ? "" : key.trim();
+            if (k.isEmpty()) {
+                out.put("list", new JSONArray());
+                return out.toString();
+            }
+            // 站点搜索就是 /filter?search={编码}（浏览器实测）：让页面 JS 自己
+            // 按 body 算 proof 发 filter_movielist，再用 list 同款提取拿卡片。
+            // 旧版直接改 body 的 title= 会被 proof 校验 419 拒，所以才写死不可用。
+            // 走 listSlot 与分类同一条已验证通路；预热过 CAP 后免验证。
+            String q = "?search=" + java.net.URLEncoder.encode(k, "UTF-8")
+                    .replace("+", "%20");
+            String cacheKey = "search|" + k;
+            String raw;
+            ListCache c = listCaches.get(cacheKey);
+            boolean hit = c != null && c.raw != null
+                    && System.currentTimeMillis() - c.at < LIST_CACHE_MS;
+            if (hit) {
+                raw = c.raw;
+            } else {
+                raw = fetchList(q);
+                if (raw != null) listCaches.put(cacheKey,
+                        new ListCache(raw, System.currentTimeMillis()));
+            }
+            JSONArray list = parseList(raw);
+            int total = list.length();
+            if (raw != null) {
+                JSONObject j = jsonOf(raw);
+                if (j != null) total = Math.max(total, j.optInt("total", 0));
+            }
+            out.put("page", 1);
+            out.put("pagecount", 1);
+            out.put("limit", 20);
+            out.put("total", total);
+            out.put("list", list);
+            dlog("search key=" + k + " quick=" + quick + " items=" + list.length()
+                    + " total=" + total + " cache=" + (hit ? "hit" : "miss")
+                    + " capWarm=" + (capWarmAt > 0
+                            && System.currentTimeMillis() - capWarmAt < CAP_WARM_MS)
+                    + " cost=" + (System.currentTimeMillis() - t0) + "ms");
+        } catch (Throwable e) {
+            dlog("search err key=" + key + " " + e
+                    + " cost=" + (System.currentTimeMillis() - t0) + "ms");
+            try {
+                out.put("list", new JSONArray());
+            } catch (Exception ignored) {
+            }
+        }
         return out.toString();
     }
 
@@ -1444,8 +1503,8 @@ public class Gaze extends Spider {
         JSONArray cls = new JSONArray();
         // 这 5 个 tid 都有实测数据支撑；v4 里的「综艺」没有验证过取值，已去掉，
         // 免得又一个 tab 拿到「全部」的列表。
-        String[][] tabs = {{"all", "全部"}, {"movie", "电影"}, {"tv", "电视剧"},
-                {"bangumi", "番剧"}, {"cartoon", "国漫"}};
+        String[][] tabs = {{"all", "全部"}, {"cn", "国产剧"}, {"movie", "电影"},
+                {"tv", "电视剧"}, {"bangumi", "番剧"}, {"cartoon", "国漫"}};
         for (String[] t : tabs) {
             JSONObject c = new JSONObject();
             c.put("type_id", t[0]);
@@ -1534,7 +1593,7 @@ public class Gaze extends Spider {
         } catch (Exception ignored) {
         }
         JSONObject f = new JSONObject();
-        String[] tids = {"all", "movie", "tv", "bangumi", "cartoon"};
+        String[] tids = {"all", "cn", "movie", "tv", "bangumi", "cartoon"};
         for (String t : tids) {
             try { f.put(t, groups); } catch (Exception ignored) { }
         }
@@ -1542,13 +1601,15 @@ public class Gaze extends Spider {
     }
 
     /** 壳子传来的筛选值 → /filter 的 query。值都来自上面固定的枚举，无需 URL 编码。 */
-    private static String filterQuery(HashMap<String, String> extend) {
+    private static String filterQuery(HashMap<String, String> extend, String tid) {
         if (extend == null || extend.isEmpty()) return "";
         StringBuilder sb = new StringBuilder();
         String[] keys = {"mcountry", "genre", "years", "sort"};
         for (String k : keys) {
             String v = extend.get(k);
             if (v == null || v.isEmpty() || "all".equals(v)) continue;
+            // 国产剧 query 已带 mcountry=1，筛选再带会重复参数，页面取哪个未知
+            if ("cn".equals(tid) && "mcountry".equals(k)) continue;
             if ("sort".equals(k) && "updatetime".equals(v)) continue;
             sb.append('&').append(k).append('=').append(v);
         }
@@ -2416,9 +2477,20 @@ public class Gaze extends Spider {
                     }
                     // 条数没涨：播放器没重新加载，可能点的就是当前集，继续等一会儿
                 }
-                if (round % 6 == 0) {
+                if (round % 3 == 0) {
                     String diag = g("diag()", 1500);
-                    dlog("grab diag " + (diag == null ? "no-diag" : diag));
+                    if (round % 6 == 0) dlog("grab diag " + (diag == null ? "no-diag" : diag));
+                    // blob 已在 WebView 内播放（rs=4）但 murl/m3u8 计数始终 0：
+                    // hook 抓不到这条链，再等满预算+重试一轮约 60s 也是同样结果，
+                    // 提前回退 parse=1。给足 12s 让正常链先出直链，不误杀慢链。
+                    if (diag != null && System.currentTimeMillis() - clickedAt > 12000
+                            && diag.indexOf("blob:") >= 0 && diag.indexOf("\"rs\":4") >= 0
+                            && diag.indexOf("\"n\":0") >= 0 && diag.indexOf("\"m\":0") >= 0) {
+                        lastGrabBlobPlaying = true;
+                        dlog("grab blob-playing early fallback ep=" + target
+                                + " waited=" + (System.currentTimeMillis() - clickedAt) + "ms");
+                        return null;
+                    }
                 }
             }
             // v16-probe：每轮都读一次 vu 探针（很便宜），变化时打日志，确认 WebView 走哪条分支
@@ -2491,6 +2563,7 @@ public class Gaze extends Spider {
         }
         try {
             long tGrab = System.currentTimeMillis();
+            lastGrabBlobPlaying = false;
             String got = grabM3u8(mid, ep);
 
             // 【v15：同一个片子有时能播有时不能的根因】
@@ -2505,7 +2578,10 @@ public class Gaze extends Spider {
                 load(base + "/play/" + mid, PAGE_READY_MS);
                 got = grabM3u8(mid, ep);
             }
-            if (got == null) {
+            if (got == null && lastGrabBlobPlaying) {
+                dlog("player skip retry blob-playing mid=" + mid
+                        + " first=" + (System.currentTimeMillis() - tGrab) + "ms");
+            } else if (got == null) {
                 // 没拿到：多半是 CAP 没过 / 页面没起来。
                 // 重试一次，比直接回退网页模式强 —— 网页模式在壳子里同样过不了 CAP，必然播不了。
                 dlog("player retry mid=" + mid + " first=" + (System.currentTimeMillis() - tGrab) + "ms");
