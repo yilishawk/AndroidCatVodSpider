@@ -29,9 +29,21 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v25-fastfail
+ * Gaze（gaze.red / gaze.host）CatVod Spider —— WebView 中继版 v26-listguard-httpdetail
  * 目标工程：yilishawk/AndroidCatVodSpider（multiThread 分支）
  * ===========================================================================
+ * 【v26-listguard-httpdetail（2026-12-24 17:38 真机日志）】
+ *   预热假成功串数据：loadAsync 后首轮轮询读到上一页（国产页）旧 DOM 的
+ *   list，tv/movie/bangumi/cartoon 全部 cost 6~16ms、len 同为 6578 入缓存，
+ *   movie total=135 与国产相同。⇒ pushList 给每条响应打 location.search +
+ *   时间戳标签，fetchList 只接受 query 与目标一致且在本轮导航之后到达的
+ *   数据，旧页数据不得入缓存；list ok 日志带 href 校验结果。
+ *   详情仍慢（total 4.8~6.6s，round17~22 才出选集）：先用 WebView 的
+ *   cap cookie 走 http 直抓 /play/{mid} 解析选集/线路/meta（SSR 文本与
+ *   SNAP 同源），成功 <1~2s 返回，失败回退 WebView 原路；另在
+ *   shouldInterceptRequest 拦图片/字体（及 list 槽媒体）重资源加速页面 JS，
+ *   不拦 cap/cloudflare/js/css，play 槽不拦媒体免伤播放抓取。
+ *
  * 【v22-dom：选集 DOM 兜底（2026-12-24 真机日志）】
  *   CAP 已能过（challenge→redeem，分类 list ok），但新版播放页选集按钮不再带
  *   [data-path]（SNAP dp=0），eps() 恒空、详情只剩 id。⇒ eps/click/rectOf 在
@@ -706,7 +718,7 @@ public class Gaze extends Spider {
             "  return JSON.stringify(g.vu);" +
             " };" +
             // ===== end v16-probe =====
-            " function pushList(t){ try{ if(t && t.indexOf('mlist')>=0) g.lists.push(t); }catch(e){} }" +
+            " function pushList(t){ try{ if(t && t.indexOf('mlist')>=0){ g.lists.push({t:t,s:(location.search||''),at:Date.now()}); if(g.lists.length>8) g.lists.shift(); } }catch(e){} }" +
             // _murl 接口回的是 {"code":1,"url":"https://lf9-csp-sign.bytetos.com/....mp4?x-signature=..."}
             // 这是**整片直链**（faststart，moov 在前，支持 Range），比 m3u8 那条链子简单得多。
             // 接口路径带随机前缀（如 fetch_189c_murl），所以只按后缀 _murl 匹配。
@@ -790,7 +802,13 @@ public class Gaze extends Spider {
             "  return JSON.stringify({x:cx,y:cy,w:innerWidth,h:innerHeight," +
             "   bw:Math.round(r.width),bh:Math.round(r.height),bx:Math.round(r.x),by:Math.round(r.y)," +
             "   inview:(cy>=0&&cy<=innerHeight&&cx>=0&&cx<=innerWidth)?1:0,st:st}); };" +
-            " N.list=function(){ return g.lists.length? g.lists[g.lists.length-1] : ''; };" +
+            " N.list=function(){ return g.lists.length? g.lists[g.lists.length-1].t : ''; };" +
+            // v26：只认 query 与目标一致、且在本轮导航之后到达的 list。
+            // loadAsync 提交后旧页 DOM/注入对象还在，首轮轮询读到的就是上一分类数据
+            // （预热 tv/movie/... 全串成国产列表的根因），必须按标签拒收。
+            " N.listFor=function(q,since){ var norm=function(x){ try{ return decodeURIComponent(x||''); }catch(e){ return x||''; } };" +
+            "  var want=norm(q); for(var i=g.lists.length-1;i>=0;i--){ var e=g.lists[i];" +
+            "   if(norm(e.s)===want && e.at>=since) return e.t; } return ''; };" +
             " var txtOf=function(e){ return ((e&&e.textContent)||'').replace(/\\s+/g,' ').trim(); };" +
             // v22：新版选集按钮无 [data-path]（SNAP dp=0），按按钮文本「第N集」兜底。
             " var epBtns=function(){ var n=document.querySelectorAll('button,a,[role=button],li'); var seen={},o=[];" +
@@ -1085,6 +1103,30 @@ public class Gaze extends Spider {
                             || u.indexOf("filter_movielist") >= 0) {
                         dlog("net " + r.getMethod() + " " + u);
                     }
+                    // v26：拦重资源加速页面 JS（隐藏 WebView 不需要图/字体；
+                    // list 槽也不需要媒体）。不拦 js/css/cap/cloudflare/play 槽媒体，
+                    // 免伤验证与播放抓取。
+                    if (!r.isForMainFrame() && "GET".equals(r.getMethod())
+                            && u.indexOf("/event/cap/") < 0 && u.indexOf("/cdn-cgi/") < 0) {
+                        String lu = u.toLowerCase();
+                        int qq = lu.indexOf('?');
+                        String pathOnly = qq >= 0 ? lu.substring(0, qq) : lu;
+                        boolean heavy = pathOnly.endsWith(".jpg") || pathOnly.endsWith(".jpeg")
+                                || pathOnly.endsWith(".png") || pathOnly.endsWith(".webp")
+                                || pathOnly.endsWith(".gif") || pathOnly.endsWith(".ico")
+                                || pathOnly.endsWith(".woff") || pathOnly.endsWith(".woff2")
+                                || pathOnly.endsWith(".ttf") || pathOnly.endsWith(".otf")
+                                || lu.indexOf("clarity.ms") >= 0;
+                        if (!heavy && "list".equals(s.name)) {
+                            heavy = pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m3u8")
+                                    || pathOnly.endsWith(".ts") || pathOnly.endsWith(".m4s");
+                        }
+                        if (heavy) {
+                            return new android.webkit.WebResourceResponse(
+                                    "image/gif", null,
+                                    new java.io.ByteArrayInputStream(new byte[0]));
+                        }
+                    }
                     if (r.isForMainFrame() && "GET".equals(r.getMethod())
                             && (u.indexOf("/filter") >= 0 || u.indexOf("/play/") >= 0)) {
                         String ck = "";
@@ -1294,6 +1336,9 @@ public class Gaze extends Spider {
         // v25：预算分冷热——cap 已热时数据约 3s 到，10s 还没到就快速失败走兜底，
         // 不再空等 20s；冷启动过 CAP 要 13~14s，保留 20s。
         boolean warm0 = capWarmAt > 0 && t0 - capWarmAt < CAP_WARM_MS;
+        String q = query == null ? "" : query;
+        String qJs = q.replace("\\", "\\\\").replace("'", "\\'");
+        boolean staleLogged = false;
         if (!loadAsync(url)) return null;
         long deadline = t0 + (warm0 ? 10000L : LIST_BUDGET_MS);
         long loadAt = t0;
@@ -1304,13 +1349,25 @@ public class Gaze extends Spider {
             round++;
             if (round == 1 || round % 4 == 0) ensureHook();
             // 数据优先：list 已到就立即返回，不等 onPageFinished、不再点 CAP
-            String list = g("list()", 2500);
+            // v26：按 query+导航时间校验，旧页 list 拒收（防预热串数据入缓存）
+            String list = g("listFor('" + qJs + "'," + loadAt + ")", 2500);
             if (list == null) list = "";
             if (list.indexOf("mlist") >= 0) {
+                String href = ev("(location.pathname+location.search)", 800);
                 dlog("list ok " + query + " round=" + round + " len=" + list.length()
                         + " cost=" + (System.currentTimeMillis() - t0) + "ms"
-                        + " fin=" + (listSlot.pageFinishedAt >= loadAt));
+                        + " fin=" + (listSlot.pageFinishedAt >= loadAt)
+                        + " href=" + href + " hrefOk=" + (href != null
+                                && href.indexOf("/filter" + q) >= 0));
                 return list;
+            }
+            if (!staleLogged && round <= 2) {
+                String any = g("list()", 800);
+                if (any != null && any.indexOf("mlist") >= 0) {
+                    staleLogged = true;
+                    dlog("list stale reject target=" + query
+                            + " href=" + ev("(location.pathname+location.search)", 800));
+                }
             }
             String cap = capTick();
             if (round == 1) dlog("list wait " + query + " cap=" + cap);
@@ -1761,6 +1818,177 @@ public class Gaze extends Spider {
         }
     }
 
+
+    /** v26：http 直抓详情。带 WebView 的 cap cookie GET /play/{mid}，解析 SSR
+     *  HTML 里的选集/线路/meta（与 SNAP txt、dom() 同源文本）。成功返回
+     *  {eps,dom,meta}，详情可 <1~2s 返回且不占 playSlot 页面；拿不到选集
+     *  （cap 页/结构变化）返回 null，调用方回退 WebView 原路。 */
+    private JSONObject httpDetail(String mid) {
+        long t0 = System.currentTimeMillis();
+        String cookie = "";
+        try {
+            cookie = CookieManager.getInstance().getCookie(base + "/play/" + mid);
+            if (cookie == null || cookie.isEmpty())
+                cookie = CookieManager.getInstance().getCookie(base);
+        } catch (Throwable ignored) {
+        }
+        if (cookie == null) cookie = "";
+        String html = null;
+        java.net.HttpURLConnection c = null;
+        java.io.InputStream in = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(base + "/play/" + mid).openConnection();
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(5000);
+            c.setRequestProperty("User-Agent", UA);
+            c.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8");
+            c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            if (!cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+            int code = c.getResponseCode();
+            if (code / 100 == 2) {
+                in = c.getInputStream();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+                html = new String(bos.toByteArray(), "UTF-8");
+            } else {
+                dlog("detail http code=" + code + " mid=" + mid);
+            }
+        } catch (Throwable t) {
+            dlog("detail http err " + t);
+        } finally {
+            try { if (in != null) in.close(); } catch (Throwable ignored) { }
+            try { if (c != null) c.disconnect(); } catch (Throwable ignored) { }
+        }
+        if (html == null || html.isEmpty()) return null;
+        try {
+            String title = "";
+            java.util.regex.Matcher tm = java.util.regex.Pattern
+                    .compile("(?is)<title>(.*?)</title>").matcher(html);
+            if (tm.find()) title = unesc(tm.group(1)).trim();
+            String pic = "";
+            java.util.regex.Matcher pm = java.util.regex.Pattern.compile(
+                    "(?is)<meta[^>]*property=[\"']og:image[\"'][^>]*content=[\"']([^\"']*)[\"']")
+                    .matcher(html);
+            if (pm.find()) pic = unesc(pm.group(1));
+            if (pic.isEmpty()) {
+                pm = java.util.regex.Pattern.compile(
+                        "(?is)<meta[^>]*content=[\"']([^\"']*)[\"'][^>]*property=[\"']og:image[\"']")
+                        .matcher(html);
+                if (pm.find()) pic = unesc(pm.group(1));
+            }
+            String text = html.replaceAll("(?is)<script.*?</script>", "\n")
+                    .replaceAll("(?is)<style.*?</style>", "\n")
+                    .replaceAll("(?s)<[^>]+>", "\n");
+            text = unesc(text);
+            java.util.List<String> lines = new java.util.ArrayList<String>();
+            for (String ln : text.split("\n+")) {
+                String x = ln.trim();
+                if (!x.isEmpty()) lines.add(x);
+            }
+            java.util.TreeSet<Integer> epSet = new java.util.TreeSet<Integer>();
+            java.util.regex.Pattern epPat = java.util.regex.Pattern
+                    .compile("^第\\s*(\\d+)\\s*集(?:\\s*\\d+P)?$");
+            java.util.regex.Pattern linePat = java.util.regex.Pattern
+                    .compile("^(.+?)\\s*(\\d+)\\s*集$");
+            JSONArray domLines = new JSONArray();
+            java.util.HashSet<String> seenLine = new java.util.HashSet<String>();
+            for (String x : lines) {
+                java.util.regex.Matcher em = epPat.matcher(x);
+                if (em.matches()) {
+                    int ep = parseInt(em.group(1), 0);
+                    if (ep > 0) epSet.add(ep);
+                    continue;
+                }
+                java.util.regex.Matcher lm = linePat.matcher(x);
+                if (lm.matches()) {
+                    String name = lm.group(1).trim();
+                    int cnt = parseInt(lm.group(2), 0);
+                    if (!name.isEmpty() && name.length() <= 20 && cnt > 0
+                            && seenLine.add(name)) {
+                        JSONObject o = new JSONObject();
+                        o.put("name", name);
+                        o.put("count", cnt);
+                        domLines.put(o);
+                    }
+                }
+            }
+            dlog("detail http mid=" + mid + " cost=" + (System.currentTimeMillis() - t0)
+                    + "ms cookie=" + (!cookie.isEmpty()) + " len=" + html.length()
+                    + " eps=" + epSet.size() + " lines=" + domLines.length());
+            if (epSet.isEmpty()) return null;
+            JSONArray eps = new JSONArray();
+            for (Integer ep : epSet) {
+                JSONObject e = new JSONObject();
+                e.put("p", String.valueOf(ep - 1));
+                e.put("t", "第" + ep + "集");
+                e.put("s", "dom");
+                eps.put(e);
+            }
+            String name = title;
+            int k = name.indexOf(" 在线播放");
+            if (k > 0) name = name.substring(0, k);
+            k = name.indexOf(" - IMDb");
+            if (k > 0) name = name.substring(0, k);
+            name = name.trim();
+            JSONObject dom = new JSONObject();
+            dom.put("lines", domLines);
+            dom.put("eps", epSet.size());
+            dom.put("t", name);
+            dom.put("p", pic);
+            int idx = -1;
+            for (int i = lines.size() - 1; i >= 0; i--) {
+                if (lines.get(i).equals(name)) { idx = i; break; }
+            }
+            String[] areas = {"中国大陆","中国香港","中国台湾","美国","日本","韩国","英国",
+                    "法国","德国","意大利","西班牙","印度","泰国","俄罗斯","加拿大","澳大利亚","其他"};
+            java.util.List<String> tags = new java.util.ArrayList<String>();
+            int from = idx >= 0 ? idx + 1 : 0;
+            int to = Math.min(lines.size(), from + 40);
+            for (int i = from; i < to; i++) {
+                String x = lines.get(i);
+                boolean isArea = false;
+                for (String a : areas) if (a.equals(x)) { isArea = true; break; }
+                if (!dom.has("year") && x.matches("(19|20)\\d\\d")) dom.put("year", x);
+                else if (!dom.has("area") && isArea) dom.put("area", x);
+                else if (x.length() >= 20 && x.indexOf("豆瓣") < 0 && x.indexOf("分享") < 0
+                        && !epPat.matcher(x).matches()) {
+                    if (!dom.has("content")
+                            || x.length() > dom.optString("content", "").length())
+                        dom.put("content", x);
+                } else if (x.length() <= 6 && x.indexOf("豆瓣") < 0
+                        && x.indexOf("IMDb") < 0 && !tags.contains(x)) {
+                    tags.add(x);
+                }
+            }
+            StringBuilder tg = new StringBuilder();
+            for (int i = 0; i < Math.min(6, tags.size()); i++) {
+                if (i > 0) tg.append(' ');
+                tg.append(tags.get(i));
+            }
+            dom.put("type", tg.toString());
+            JSONObject meta = new JSONObject();
+            meta.put("t", title);
+            meta.put("p", pic);
+            JSONObject out = new JSONObject();
+            out.put("eps", eps);
+            out.put("dom", dom);
+            out.put("meta", meta.toString());
+            return out;
+        } catch (Throwable t) {
+            dlog("detail http parse err " + t);
+            return null;
+        }
+    }
+
+    private static String unesc(String s) {
+        if (s == null) return "";
+        return s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ");
+    }
+
     // ===================================================================
     // detailContent：/play/{mid} → 点 CAP → 等选集按钮 → 读 [data-path]
     // ===================================================================
@@ -1797,20 +2025,33 @@ public class Gaze extends Spider {
                         + " cost=" + (System.currentTimeMillis() - detT0) + "ms");
                 return dc.raw;
             }
+            JSONArray eps = null;
+            String meta = null;
+            JSONObject dom = null;
+            int round = 0;
+            String cap = "";
+            long waitMs;
+            // v26：先 http 直抓（cap cookie），成功跳过 WebView 等选集的 5s；
+            // 失败回退下面 WebView 原路（cap 点击/轮询约定不变）。
+            JSONObject hd = httpDetail(mid);
+            boolean httpOk = hd != null;
+            if (httpOk) {
+                eps = hd.optJSONArray("eps");
+                dom = hd.optJSONObject("dom");
+                meta = hd.optString("meta", null);
+                waitMs = System.currentTimeMillis() - detT0;
+                dlog("detail http ok mid=" + mid + " wait=" + waitMs + "ms");
+            } else {
             if (!loadAsync(base + "/play/" + mid)) {
                 out.put("list", list);
                 return out.toString();
             }
             long loadAt = detT0;
             ensureHook();
-            JSONArray eps = null;
-            String meta = null;
             // v25：cap 热时详情异常上限 14s 快速返回 meta 兜底，不等满 22s
             boolean detWarm = capWarmAt > 0 && detT0 - capWarmAt < CAP_WARM_MS;
             long deadline = detT0 + (detWarm ? 14000L : DETAIL_BUDGET_MS);
             boolean reloaded = false;
-            int round = 0;
-            String cap = "";
             // v24：不等 onPageFinished，轮询选集一出立即走；path 先对上防串台
             // （慢机/SPA 下 DOM 可能还是上一部片子的）。
             while (System.currentTimeMillis() < deadline) {
@@ -1847,13 +2088,14 @@ public class Gaze extends Spider {
                 }
                 sleep(250);
             }
-            long waitMs = System.currentTimeMillis() - detT0;
+            waitMs = System.currentTimeMillis() - detT0;
             // meta/dom 无条件取：eps 为空时标题也不能退化成 id（v21 只在 eps 成功时取 meta）
             meta = g("meta()", 2000);
-            JSONObject dom = jsonOf(g("dom()", 2500));
+            dom = jsonOf(g("dom()", 2500));
+            } // end WebView fallback
             // v24 异步加载后选集可能先于线路按钮渲染：eps 已到但 dom 线路为空时
             // 短等 1.5s 再取，避免丢多线路退化成单线路
-            if (eps != null && eps.length() > 0
+            if (!httpOk && eps != null && eps.length() > 0
                     && (dom == null || dom.optJSONArray("lines") == null
                             || dom.optJSONArray("lines").length() == 0)) {
                 for (int i = 0; i < 6; i++) {
