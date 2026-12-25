@@ -6,6 +6,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -1039,6 +1041,192 @@ public class YspLive {
         return data != null ? data : body;
     }
 
+    // 凤凰游客 FLV 上游只给约 1~2 秒的突发流就 EOF，且取流间歇 403。
+    // 代理内按 FLV 标签拼接重连：标签时间戳是纪元毫秒、跨连接单调，
+    // 重连时剥掉 FLV 头/脚本标签/音视频序列头，播放器看到一条连续流。
+    private static final Map<String, Integer> PH_GENERATION = new HashMap<>();
+
+    private static int phNextGeneration(String slug) {
+        synchronized (PH_GENERATION) {
+            Integer cur = PH_GENERATION.get(slug);
+            int next = cur == null ? 1 : cur + 1;
+            PH_GENERATION.put(slug, next);
+            return next;
+        }
+    }
+
+    private static boolean phIsCurrent(String slug, int generation) {
+        synchronized (PH_GENERATION) {
+            Integer cur = PH_GENERATION.get(slug);
+            return cur != null && cur == generation;
+        }
+    }
+
+    /** 取签名地址并打开上游流；403/非 2xx/IO 失败内部重试，不暴露给播放器。 */
+    private static YspHttp.StreamResult phOpenBurst(String slug, String liveId) throws Exception {
+        Exception last = null;
+        for (int attempt = 1; attempt <= 4; attempt++) {
+            try {
+                JSONObject ticket = phApi("hub/live/auth-url?live_qa=hd&live_id=" + liveId);
+                String url = ticket.optString("live_url", "");
+                URI uri = new URI(url);
+                String host = uri.getHost() == null ? "" : uri.getHost();
+                int port = uri.getPort();
+                if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                        || !(host.equals("fengshows.cn") || host.endsWith(".fengshows.cn")
+                        || host.equals("fengshows.com") || host.endsWith(".fengshows.com"))
+                        || (port != -1 && port != 80 && port != 443 && port != 8484)
+                        || uri.getPath() == null || !uri.getPath().toLowerCase().endsWith(".flv")) {
+                    throw new Exception("phoenix bad live_url");
+                }
+                Map<String, String> headers = phHeaders();
+                headers.put("Accept", "*/*");
+                YspHttp.StreamResult stream = YspHttp.openStream(url, headers, 15_000L);
+                if (stream.code >= 200 && stream.code < 300) return stream;
+                try { stream.stream.close(); } catch (Exception ignored) { }
+                last = new Exception("phoenix stream http " + stream.code);
+                SpiderDebug.log("[YSP] phoenix burst http " + stream.code + " ref=" + slug + " attempt=" + attempt);
+            } catch (Exception ex) {
+                last = ex;
+                SpiderDebug.log("[YSP] phoenix burst fail ref=" + slug + " attempt=" + attempt + " err=" + ex.getMessage());
+            }
+            if (attempt < 4) {
+                try { Thread.sleep(300L * attempt); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            }
+        }
+        throw last != null ? last : new Exception("phoenix open failed");
+    }
+
+    /** FLV 标签级拼接流：上游 EOF/超时自动重连续传，直到客户端断开或被新请求顶掉。 */
+    private static class PhoenixRelay extends InputStream {
+        private final String slug;
+        private final String liveId;
+        private final int generation;
+        private final long startAt = System.currentTimeMillis();
+        private InputStream in;
+        private byte[] buf = new byte[0];
+        private int pos;
+        private boolean firstBurst = true;
+        private boolean headerPending;
+        private volatile boolean closed;
+        private boolean ended;
+        private long served;
+        private int reconnects;
+        private String endReason = "upstream-fail";
+
+        PhoenixRelay(String slug, String liveId, int generation, InputStream first) {
+            this.slug = slug;
+            this.liveId = liveId;
+            this.generation = generation;
+            this.in = first;
+            this.headerPending = true;
+        }
+
+        private boolean readFully(byte[] dst, int off, int len) throws IOException {
+            int got = 0;
+            while (got < len) {
+                int n = in.read(dst, off + got, len - got);
+                if (n < 0) return false;
+                got += n;
+            }
+            return true;
+        }
+
+        /** 填充下一个要发给播放器的块；false 表示流结束。 */
+        private boolean fill() {
+            while (!closed && !ended) {
+                try {
+                    if (in == null) {
+                        if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
+                        YspHttp.StreamResult next = phOpenBurst(slug, liveId);
+                        in = next.stream;
+                        headerPending = true;
+                        reconnects++;
+                    }
+                    if (headerPending) {
+                        byte[] header = new byte[13];
+                        if (!readFully(header, 0, 13) || header[0] != 'F' || header[1] != 'L' || header[2] != 'V') {
+                            throw new IOException("phoenix burst bad header");
+                        }
+                        headerPending = false;
+                        if (firstBurst) {
+                            firstBurst = false;
+                            buf = header; pos = 0;
+                            return true;
+                        }
+                        continue;
+                    }
+                    byte[] tagHead = new byte[11];
+                    if (!readFully(tagHead, 0, 11)) throw new IOException("phoenix burst eof");
+                    int type = tagHead[0] & 0xFF;
+                    int size = ((tagHead[1] & 0xFF) << 16) | ((tagHead[2] & 0xFF) << 8) | (tagHead[3] & 0xFF);
+                    if (size < 0 || size > 4 * 1024 * 1024) throw new IOException("phoenix burst bad tag size " + size);
+                    byte[] tag = new byte[11 + size + 4];
+                    System.arraycopy(tagHead, 0, tag, 0, 11);
+                    if (!readFully(tag, 11, size + 4)) throw new IOException("phoenix burst eof mid-tag");
+                    // 重连突发流的脚本标签与音视频序列头不重复发，避免播放器重置
+                    if (reconnects > 0 && size >= 2) {
+                        int b0 = tag[11] & 0xFF, b1 = tag[12] & 0xFF;
+                        if (type == 18 || (type == 8 && b0 == 0xAF && b1 == 0x00)
+                                || (type == 9 && b0 == 0x17 && b1 == 0x00)) continue;
+                    }
+                    buf = tag; pos = 0;
+                    return true;
+                } catch (Exception ex) {
+                    SpiderDebug.log("[YSP] phoenix burst end ref=" + slug + " reason=" + ex.getMessage()
+                            + " served=" + served + " reconnects=" + reconnects);
+                    if (in != null) { try { in.close(); } catch (Exception ignored) { } in = null; }
+                    if (closed) { endReason = "client-close"; break; }
+                    if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
+                    // 上游连续失败时 phOpenBurst 已重试 4 次；稍等再续，避免打爆取票接口
+                    try { Thread.sleep(500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                }
+            }
+            if (!ended) {
+                ended = true;
+                SpiderDebug.log("[YSP] phoenix relay end ref=" + slug + " reason=" + endReason
+                        + " bytes=" + served + " durMs=" + (System.currentTimeMillis() - startAt)
+                        + " reconnects=" + reconnects);
+            }
+            return false;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n < 0 ? -1 : one[0] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) return 0;
+            while (pos >= buf.length) {
+                if (!fill()) return -1;
+            }
+            int n = Math.min(len, buf.length - pos);
+            System.arraycopy(buf, pos, b, off, n);
+            pos += n;
+            served += n;
+            return n;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            endReason = "client-close";
+            InputStream cur = in;
+            in = null;
+            if (cur != null) { try { cur.close(); } catch (Exception ignored) { } }
+            if (!ended) {
+                ended = true;
+                SpiderDebug.log("[YSP] phoenix relay end ref=" + slug + " reason=client-close"
+                        + " bytes=" + served + " durMs=" + (System.currentTimeMillis() - startAt)
+                        + " reconnects=" + reconnects);
+            }
+        }
+    }
+
     private static Object[] phoenixStream(String slug) {
         Extra e = slug == null ? null : EXTRA_BY_SLUG.get(slug);
         if (e == null || e.key == null || !e.key.startsWith("ph:")) return error(404, "unknown channel");
@@ -1050,32 +1238,14 @@ public class YspLive {
                 SpiderDebug.log("[YSP] phoenix unavailable ref=" + e.slug);
                 return error(404, "phoenix unavailable");
             }
-            JSONObject ticket = phApi("hub/live/auth-url?live_qa=hd&live_id=" + liveId);
-            String url = ticket.optString("live_url", "");
-            URI uri = new URI(url);
-            String host = uri.getHost() == null ? "" : uri.getHost();
-            int port = uri.getPort();
-            if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
-                    || !(host.equals("fengshows.cn") || host.endsWith(".fengshows.cn")
-                    || host.equals("fengshows.com") || host.endsWith(".fengshows.com"))
-                    || (port != -1 && port != 80 && port != 443 && port != 8484)
-                    || uri.getPath() == null || !uri.getPath().toLowerCase().endsWith(".flv")) {
-                SpiderDebug.log("[YSP] phoenix bad live_url ref=" + e.slug);
-                return error(502, "phoenix bad live_url");
-            }
-            Map<String, String> headers = phHeaders();
-            headers.put("Accept", "*/*");
-            YspHttp.StreamResult stream = YspHttp.openStream(url, headers, 30_000L);
-            if (stream.code < 200 || stream.code >= 300) {
-                try { stream.stream.close(); } catch (Exception ignored) { }
-                SpiderDebug.log("[YSP] phoenix stream http " + stream.code + " ref=" + e.slug);
-                return error(502, "phoenix stream http " + stream.code);
-            }
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest)");
+            int generation = phNextGeneration(e.slug);
+            YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=flv-splice");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
-            return new Object[]{200, "video/x-flv", stream.stream, respHeaders};
-        } catch (Exception ex) {
+            return new Object[]{200, "video/x-flv",
+                    new PhoenixRelay(e.slug, liveId, generation, stream.stream), respHeaders};
+        } catch (Throwable ex) {
             SpiderDebug.log("[YSP] phoenix failed ref=" + e.slug + " err=" + ex.getMessage());
             return error(502, "phoenix failed: " + ex.getMessage());
         }
