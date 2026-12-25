@@ -1031,14 +1031,90 @@ public class YspLive {
         return headers;
     }
 
+    // 凤凰秀游客接口对取票频率敏感：突发流每 1~2 秒重连时若每次都取新票，
+    // 约 30~60 次/分钟会触发 IP 限流（api 全 403）。对策：签名票按 txTime
+    // 有效期（约 30 秒）缓存复用、api 全局节流、403 冷却退避不连打。
+    private static final Object PH_API_LOCK = new Object();
+    private static long phLastApiAt;
+    private static long phCooldownUntil;
+    private static long phCooldownMs = 60_000L;
+    private static final Map<String, Object[]> PH_TICKET = new HashMap<>(); // liveId -> {url, expiryMs}
+    private static final Map<String, Object[]> PH_DETAIL = new HashMap<>(); // liveId -> {available, atMs}
+
+    private static class PhoenixCooldown extends Exception {
+        final long waitMs;
+        PhoenixCooldown(long waitMs) { super("phoenix api cooldown " + (waitMs / 1000) + "s"); this.waitMs = waitMs; }
+    }
+
     private static JSONObject phApi(String path) throws Exception {
-        YspHttp.Result r = YspHttp.get("https://api.fengshows.cn/" + path, phHeaders(), 15_000L);
-        if (r.code < 200 || r.code >= 300) throw new Exception("phoenix api http " + r.code);
-        JSONObject body = new JSONObject(r.text());
-        if (body.has("status") && !"0".equals(String.valueOf(body.opt("status"))))
-            throw new Exception("phoenix api status " + body.opt("status"));
-        JSONObject data = body.optJSONObject("data");
-        return data != null ? data : body;
+        synchronized (PH_API_LOCK) {
+            long now = System.currentTimeMillis();
+            if (now < phCooldownUntil) throw new PhoenixCooldown(phCooldownUntil - now);
+            long pace = phLastApiAt + 1_500L - now;
+            if (pace > 0) {
+                try { Thread.sleep(pace); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            }
+            phLastApiAt = System.currentTimeMillis();
+            YspHttp.Result r = YspHttp.get("https://api.fengshows.cn/" + path, phHeaders(), 15_000L);
+            if (r.code == 403 || r.code == 429) {
+                phCooldownUntil = System.currentTimeMillis() + phCooldownMs;
+                SpiderDebug.log("[YSP] phoenix api http " + r.code + " cooldown=" + (phCooldownMs / 1000) + "s");
+                phCooldownMs = Math.min(phCooldownMs * 2, 300_000L);
+                throw new PhoenixCooldown(phCooldownUntil - System.currentTimeMillis());
+            }
+            if (r.code < 200 || r.code >= 300) throw new Exception("phoenix api http " + r.code);
+            phCooldownMs = 60_000L;
+            JSONObject body = new JSONObject(r.text());
+            if (body.has("status") && !"0".equals(String.valueOf(body.opt("status"))))
+                throw new Exception("phoenix api status " + body.opt("status"));
+            JSONObject data = body.optJSONObject("data");
+            return data != null ? data : body;
+        }
+    }
+
+    /** 取签名地址：优先复用未过期票据（零 api 调用），过期才取新票。 */
+    private static String phTicket(String liveId, boolean forceFresh) throws Exception {
+        if (!forceFresh) {
+            synchronized (PH_TICKET) {
+                Object[] cached = PH_TICKET.get(liveId);
+                if (cached != null && System.currentTimeMillis() < (Long) cached[1]) return (String) cached[0];
+            }
+        }
+        JSONObject ticket = phApi("hub/live/auth-url?live_qa=hd&live_id=" + liveId);
+        String url = ticket.optString("live_url", "");
+        long expiry = System.currentTimeMillis() + 20_000L;
+        Matcher m = Pattern.compile("[?&]txTime=([0-9a-fA-F]+)").matcher(url);
+        if (m.find()) {
+            try {
+                long tx = Long.parseLong(m.group(1), 16) * 1000L;
+                // txTime 是签名过期时刻；提前 5 秒失效，避免临界 403
+                if (tx > System.currentTimeMillis()) expiry = tx - 5_000L;
+            } catch (NumberFormatException ignored) { }
+        }
+        synchronized (PH_TICKET) { PH_TICKET.put(liveId, new Object[]{url, expiry}); }
+        SpiderDebug.log("[YSP] phoenix ticket fresh ttl=" + Math.max(0, (expiry - System.currentTimeMillis()) / 1000) + "s");
+        return url;
+    }
+
+    private static void phInvalidateTicket(String liveId, String url) {
+        synchronized (PH_TICKET) {
+            Object[] cached = PH_TICKET.get(liveId);
+            if (cached != null && url.equals(cached[0])) PH_TICKET.remove(liveId);
+        }
+    }
+
+    /** 频道可用性详情缓存 10 分钟，避免每次点台/探针都打 api。 */
+    private static boolean phAvailable(String liveId) throws Exception {
+        synchronized (PH_DETAIL) {
+            Object[] cached = PH_DETAIL.get(liveId);
+            if (cached != null && System.currentTimeMillis() - (Long) cached[1] < 600_000L)
+                return (Boolean) cached[0];
+        }
+        JSONObject detail = phApi("hub/resource/live/" + liveId + "?platform=web");
+        boolean ok = detail.optInt("available", 1) != 0 && !detail.optBoolean("region_unauthorized", false)
+                && "tv".equals(detail.optString("live_type", "tv"));
+        synchronized (PH_DETAIL) { PH_DETAIL.put(liveId, new Object[]{ok, System.currentTimeMillis()}); }
+        return ok;
     }
 
     // 凤凰游客 FLV 上游只给约 1~2 秒的突发流就 EOF，且取流间歇 403。
@@ -1062,13 +1138,12 @@ public class YspLive {
         }
     }
 
-    /** 取签名地址并打开上游流；403/非 2xx/IO 失败内部重试，不暴露给播放器。 */
+    /** 打开上游突发流：复用缓存票据；流 403 时只换新票重试一次，不连打 api。 */
     private static YspHttp.StreamResult phOpenBurst(String slug, String liveId) throws Exception {
         Exception last = null;
-        for (int attempt = 1; attempt <= 4; attempt++) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            String url = phTicket(liveId, attempt > 1);
             try {
-                JSONObject ticket = phApi("hub/live/auth-url?live_qa=hd&live_id=" + liveId);
-                String url = ticket.optString("live_url", "");
                 URI uri = new URI(url);
                 String host = uri.getHost() == null ? "" : uri.getHost();
                 int port = uri.getPort();
@@ -1077,6 +1152,7 @@ public class YspLive {
                         || host.equals("fengshows.com") || host.endsWith(".fengshows.com"))
                         || (port != -1 && port != 80 && port != 443 && port != 8484)
                         || uri.getPath() == null || !uri.getPath().toLowerCase().endsWith(".flv")) {
+                    phInvalidateTicket(liveId, url);
                     throw new Exception("phoenix bad live_url");
                 }
                 Map<String, String> headers = phHeaders();
@@ -1084,14 +1160,17 @@ public class YspLive {
                 YspHttp.StreamResult stream = YspHttp.openStream(url, headers, 15_000L);
                 if (stream.code >= 200 && stream.code < 300) return stream;
                 try { stream.stream.close(); } catch (Exception ignored) { }
+                phInvalidateTicket(liveId, url);
                 last = new Exception("phoenix stream http " + stream.code);
                 SpiderDebug.log("[YSP] phoenix burst http " + stream.code + " ref=" + slug + " attempt=" + attempt);
+            } catch (PhoenixCooldown cd) {
+                throw cd;
             } catch (Exception ex) {
                 last = ex;
                 SpiderDebug.log("[YSP] phoenix burst fail ref=" + slug + " attempt=" + attempt + " err=" + ex.getMessage());
             }
-            if (attempt < 4) {
-                try { Thread.sleep(300L * attempt); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            if (attempt < 2) {
+                try { Thread.sleep(1_000L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
             }
         }
         throw last != null ? last : new Exception("phoenix open failed");
@@ -1178,8 +1257,13 @@ public class YspLive {
                     if (in != null) { try { in.close(); } catch (Exception ignored) { } in = null; }
                     if (closed) { endReason = "client-close"; break; }
                     if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
-                    // 上游连续失败时 phOpenBurst 已重试 4 次；稍等再续，避免打爆取票接口
-                    try { Thread.sleep(500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                    // api 限流冷却期内等冷却结束再续（上限 70 秒），不连打加重限流；
+                    // 其他失败间隔 2 秒。等待期间播放器靠已有缓冲，流不断开。
+                    long wait = ex instanceof PhoenixCooldown
+                            ? Math.min(((PhoenixCooldown) ex).waitMs + 500L, 70_000L) : 2_000L;
+                    try { Thread.sleep(wait); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                    if (closed) { endReason = "client-close"; break; }
+                    if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
                 }
             }
             if (!ended) {
@@ -1232,15 +1316,13 @@ public class YspLive {
         if (e == null || e.key == null || !e.key.startsWith("ph:")) return error(404, "unknown channel");
         String liveId = e.key.substring(3);
         try {
-            JSONObject detail = phApi("hub/resource/live/" + liveId + "?platform=web");
-            if (detail.optInt("available", 1) == 0 || detail.optBoolean("region_unauthorized", false)
-                    || !"tv".equals(detail.optString("live_type", "tv"))) {
+            if (!phAvailable(liveId)) {
                 SpiderDebug.log("[YSP] phoenix unavailable ref=" + e.slug);
                 return error(404, "phoenix unavailable");
             }
             int generation = phNextGeneration(e.slug);
             YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=flv-splice");
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=flv-splice ticket-cache");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
             return new Object[]{200, "video/x-flv",
