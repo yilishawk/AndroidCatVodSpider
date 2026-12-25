@@ -44,8 +44,8 @@ public class Wsyzy extends Spider {
             new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备电影天堂", "https://api.dyttcj.com", SearchMode.SUGGEST, "/from/dyttm3u8"),
             new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php",                    SearchMode.PROVIDE_VOD),
-            new ExtraSource("备无尽", "https://api.wujinapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
-            new ExtraSource("备红牛", "https://hongniuziyuan.com", SearchMode.PROVIDE_VOD, "/from/hnm3u8"),
+            new ExtraSource("备暴风", "https://bfzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD), // 无尽 wd 搜索被源站忽略，2026-12-25 换暴风
+            new ExtraSource("备红牛", "https://www.hongniuzy2.com/api.php/provide/vod/from/hnm3u8", SearchMode.PROVIDE_VOD), // 官网域名无采集接口，接口域名 hongniuzy2.com
 
             // new ExtraSource("备3", "https://xxx.com/api.php/provide/vod",                       SearchMode.PROVIDE_VOD),
             // new ExtraSource("备4", "https://yyy.com",                                           SearchMode.SUGGEST),
