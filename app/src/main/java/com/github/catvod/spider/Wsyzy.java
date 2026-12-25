@@ -1,9 +1,12 @@
 package com.github.catvod.spider;
 
+import android.content.Context;
+
 import com.github.catvod.bean.Class;
 import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.crawler.Spider;
+import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
 
 import org.json.JSONArray;
@@ -66,8 +69,11 @@ public class Wsyzy extends Spider {
     // 云播线路屏蔽开关：true = 只保留直链（m3u8/mp4），false = 全部保留
     private static final boolean BLOCK_CLOUD = true;
 
-    // 副接口每个超时时间（秒）
-    private static final int EXTRA_TIMEOUT = 3;
+    // 副接口整体超时（毫秒）：所有副源并发，总等待不超过此值，慢源直接放弃不拖详情
+    private static final int EXTRA_TIMEOUT_MS = 2500;
+
+    // 运行时副源列表 = 内置 SOURCES + 配置 ext 追加（见 init）
+    private static volatile ExtraSource[] sources = SOURCES;
 
     // ========================================================
     // ==================== 配置区 结束 =======================
@@ -98,6 +104,43 @@ public class Wsyzy extends Spider {
             this.baseUrl = baseUrl;
             this.mode = mode;
             this.detailPath = detailPath == null ? "" : detailPath;
+        }
+    }
+
+    /**
+     * 加采集副源最方便的方式：不用改代码，在配置该站点的 ext 里写 JSON，刷新配置即生效：
+     *   "ext": "{\"sources\":[{\"label\":\"备新源\",\"url\":\"https://xxx.com/api.php/provide/vod\",\"mode\":\"PROVIDE_VOD\"}]}"
+     * mode 可选 PROVIDE_VOD（默认，url 填完整采集接口，可带 /from/线路）/ SUGGEST（url 只填根域名，
+     * 可加 "detailPath":"/from/xxx"）/ APIJSON_DETAIL（搜索详情合一接口）。
+     * ext 里的源追加在内置源之后；加 "replaceSources":true 则只用 ext 里的源。
+     * 也可以改代码：在上方 SOURCES 数组追加一行 new ExtraSource(...)。
+     */
+    @Override
+    public void init(Context context, String extend) throws Exception {
+        sources = SOURCES;
+        if (extend == null || !extend.trim().startsWith("{")) return;
+        try {
+            JSONObject ext = new JSONObject(extend);
+            JSONArray arr = ext.optJSONArray("sources");
+            if (arr == null || arr.length() == 0) return;
+            List<ExtraSource> list = new ArrayList<>();
+            if (!ext.optBoolean("replaceSources", false)) list.addAll(Arrays.asList(SOURCES));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String label = o.optString("label", o.optString("name", "备源" + (i + 1)));
+                String url = o.optString("url", o.optString("baseUrl"));
+                if (url.isEmpty()) continue;
+                SearchMode mode = SearchMode.PROVIDE_VOD;
+                try { mode = SearchMode.valueOf(o.optString("mode", "PROVIDE_VOD").toUpperCase()); }
+                catch (Exception ignored) { }
+                list.add(new ExtraSource(label, url, mode, o.optString("detailPath")));
+            }
+            sources = list.toArray(new ExtraSource[0]);
+            SpiderDebug.log("[Wsyzy] sources=" + sources.length + " (ext appended)");
+        } catch (Throwable e) {
+            SpiderDebug.log("[Wsyzy] ext parse failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            sources = SOURCES;
         }
     }
 
@@ -176,16 +219,21 @@ public class Wsyzy extends Spider {
         List<String> urlList = new ArrayList<>();
         splitPlay(item.optString("vod_play_from"), item.optString("vod_play_url"), fromList, urlList, null);
 
-        // 并发查所有副接口
-        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, SOURCES.length));
+        // 并发查所有副接口，整体截止 EXTRA_TIMEOUT_MS（旧版逐个 get 3 秒，慢源叠加拖详情）
+        String year = item.optString("vod_year");
+        String typeName = item.optString("type_name");
+        ExtraSource[] srcs = sources;
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, srcs.length));
         List<Future<List<String[]>>> futures = new ArrayList<>();
-        for (int i = 0; i < SOURCES.length; i++) {
-            final int idx = i;
-            futures.add(pool.submit((Callable<List<String[]>>) () -> searchExtra(idx, title)));
+        for (ExtraSource src : srcs) {
+            futures.add(pool.submit((Callable<List<String[]>>) () -> searchExtra(src, title, year, typeName)));
         }
+        long deadline = System.currentTimeMillis() + EXTRA_TIMEOUT_MS;
         for (Future<List<String[]>> f : futures) {
             try {
-                for (String[] pair : f.get(EXTRA_TIMEOUT, TimeUnit.SECONDS)) {
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0) break;
+                for (String[] pair : f.get(remain, TimeUnit.MILLISECONDS)) {
                     fromList.add(pair[0]);
                     urlList.add(pair[1]);
                 }
@@ -342,33 +390,22 @@ public class Wsyzy extends Spider {
         classes.addAll(sortedClasses);
     }
 
-    private static List<String[]> searchExtra(int idx, String title) {
+    // 副源匹配：同名候选按类型一致+年份一致打分选最优，避免电视剧补到同名电影线路
+    private static List<String[]> searchExtra(ExtraSource src, String title, String year, String typeName) {
         List<String[]> out = new ArrayList<>();
-        ExtraSource src = SOURCES[idx];
         try {
             String wd = URLEncoder.encode(title, "UTF-8");
             String target = normalize(title);
+            String wantType = DoubanWsyzy.classifyType(typeName);
 
             if (src.mode == SearchMode.APIJSON_DETAIL) {
-                // 搜索详情合一：一次请求直接返回匹配详情，无需二次请求查详情
                 String url = src.baseUrl + "?wd=" + wd + "&ac=detail";
                 JSONObject obj = new JSONObject(OkHttp.string(url));
                 JSONArray list = obj.optJSONArray("list");
-                if (list != null) {
-                    for (int j = 0; j < list.length(); j++) {
-                        JSONObject extraVod = list.getJSONObject(j);
-                        if (!target.equals(normalize(extraVod.optString("vod_name")))) continue;
-                        List<String> fromOut = new ArrayList<>();
-                        List<String> urlOut = new ArrayList<>();
-                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"), fromOut, urlOut, src.label);
-                        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
-                        break; // 精确匹配到一条即可
-                    }
-                }
+                JSONObject best = pickBest(list, target, year, wantType, "vod_name");
+                if (best != null) addLines(out, best, src.label);
                 return out;
             }
-
-            String matchId = null;
 
             if (src.mode == SearchMode.SUGGEST) {
                 String suggestUrl = src.baseUrl + "/index.php/ajax/suggest.html?mid=1&wd=" + wd;
@@ -377,52 +414,64 @@ public class Wsyzy extends Spider {
                 if (list != null) {
                     for (int j = 0; j < list.length(); j++) {
                         JSONObject it = list.getJSONObject(j);
-                        if (target.equals(normalize(it.optString("name")))) {
-                            matchId = it.optString("id");
-                            break;
-                        }
-                    }
-                }
-                if (matchId != null) {
-                    String detailBase = src.baseUrl + "/api.php/provide/vod" + src.detailPath;
-                    JSONObject dObj = new JSONObject(OkHttp.string(detailBase + "?ac=detail&ids=" + matchId));
-                    JSONArray dList = dObj.optJSONArray("list");
-                    if (dList != null && dList.length() > 0) {
+                        if (!target.equals(normalize(it.optString("name")))) continue;
+                        String detailBase = src.baseUrl + "/api.php/provide/vod" + src.detailPath;
+                        JSONObject dObj = new JSONObject(OkHttp.string(detailBase + "?ac=detail&ids=" + it.optString("id")));
+                        JSONArray dList = dObj.optJSONArray("list");
+                        if (dList == null || dList.length() == 0) continue;
                         JSONObject extraVod = dList.getJSONObject(0);
-                        List<String> fromOut = new ArrayList<>();
-                        List<String> urlOut = new ArrayList<>();
-                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"), fromOut, urlOut, src.label);
-                        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
+                        if (!typeOk(extraVod, wantType)) {
+                            SpiderDebug.log("[Wsyzy] extra reject type src=" + src.label + " title=" + title
+                                    + " candType=" + extraVod.optString("type_name"));
+                            continue;
+                        }
+                        addLines(out, extraVod, src.label);
+                        break;
                     }
                 }
-
             } else {
                 JSONObject obj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=videolist&wd=" + wd));
                 JSONArray list = obj.optJSONArray("list");
-                if (list != null) {
-                    for (int j = 0; j < list.length(); j++) {
-                        JSONObject it = list.getJSONObject(j);
-                        if (target.equals(normalize(it.optString("vod_name")))) {
-                            matchId = it.optString("vod_id");
-                            break;
-                        }
-                    }
-                }
-                if (matchId != null) {
-                    JSONObject dObj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&ids=" + matchId));
+                JSONObject best = pickBest(list, target, year, wantType, "vod_name");
+                if (best != null) {
+                    JSONObject dObj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&ids=" + best.optString("vod_id")));
                     JSONArray dList = dObj.optJSONArray("list");
-                    if (dList != null && dList.length() > 0) {
-                        JSONObject extraVod = dList.getJSONObject(0);
-                        List<String> fromOut = new ArrayList<>();
-                        List<String> urlOut = new ArrayList<>();
-                        splitPlay(extraVod.optString("vod_play_from"), extraVod.optString("vod_play_url"), fromOut, urlOut, src.label);
-                        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
-                    }
+                    if (dList != null && dList.length() > 0) addLines(out, dList.getJSONObject(0), src.label);
                 }
             }
         } catch (Exception e) {
             System.out.println("❌ [多源] " + src.label + " 查询异常: " + e.getMessage());
         }
         return out;
+    }
+
+    private static boolean typeOk(JSONObject vod, String wantType) {
+        if (wantType == null || wantType.isEmpty()) return true;
+        String cand = DoubanWsyzy.classifyType(vod.optString("type_name"));
+        return cand.isEmpty() || cand.equals(wantType);
+    }
+
+    // 精确同名候选里选：类型不一致排除，年份一致优先
+    private static JSONObject pickBest(JSONArray list, String target, String year, String wantType, String nameKey) {
+        if (list == null) return null;
+        JSONObject best = null;
+        int bestScore = -1;
+        for (int j = 0; j < list.length(); j++) {
+            JSONObject it = list.optJSONObject(j);
+            if (it == null || !target.equals(normalize(it.optString(nameKey)))) continue;
+            if (!typeOk(it, wantType)) continue;
+            int score = 0;
+            String candYear = it.optString("vod_year");
+            if (!year.isEmpty() && !candYear.isEmpty()) score += year.equals(candYear) ? 10 : -10;
+            if (score > bestScore) { bestScore = score; best = it; }
+        }
+        return best;
+    }
+
+    private static void addLines(List<String[]> out, JSONObject vod, String label) {
+        List<String> fromOut = new ArrayList<>();
+        List<String> urlOut = new ArrayList<>();
+        splitPlay(vod.optString("vod_play_from"), vod.optString("vod_play_url"), fromOut, urlOut, label);
+        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
     }
 }

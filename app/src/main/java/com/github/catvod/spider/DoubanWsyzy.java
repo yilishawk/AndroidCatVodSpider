@@ -22,7 +22,12 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 豆瓣展示 + Wsyzy 播放合并站点：
@@ -36,6 +41,8 @@ public class DoubanWsyzy extends Spider {
     private final Wsyzy wsyzy = new Wsyzy();
     // 片名|年份 -> Wsyzy 主源 id，避免重复点击重复搜索
     private static final ConcurrentHashMap<String, String> MATCH_CACHE = new ConcurrentHashMap<>();
+    // 详情结果短缓存（3 分钟）：重复点击秒开，集数更新延迟最多 3 分钟
+    private static final ConcurrentHashMap<String, String[]> DETAIL_CACHE = new ConcurrentHashMap<>();
 
     private Map<String, String> getHeader() {
         Map<String, String> header = new HashMap<>();
@@ -48,13 +55,17 @@ public class DoubanWsyzy extends Spider {
 
     @Override
     public void init(Context context, String extend) throws Exception {
+        // ext 透传给 Wsyzy：可在配置里加采集副源，格式见 Wsyzy.init 注释
+        wsyzy.init(context, extend);
     }
 
     @Override
     public String homeContent(boolean filter) throws Exception {
         List<Class> classes = new ArrayList<>();
-        List<String> typeIds = Arrays.asList("hot_gaia", "tv_hot", "show_hot", "movie", "tv", "rank_list_movie", "rank_list_tv");
-        List<String> typeNames = Arrays.asList("热门电影", "热播剧集", "热播综艺", "电影筛选", "电视筛选", "电影榜单", "电视剧榜单");
+        List<String> typeIds = Arrays.asList("tv_domestic", "tv_american", "tv_japanese", "tv_korean", "tv_animation",
+                "hot_gaia", "tv_hot", "show_hot", "movie", "tv", "rank_list_movie", "rank_list_tv");
+        List<String> typeNames = Arrays.asList("国产剧", "欧美剧", "日剧", "韩剧", "动画",
+                "热门电影", "热播剧集", "热播综艺", "电影筛选", "电视筛选", "电影榜单", "电视剧榜单");
         for (int i = 0; i < typeIds.size(); i++) classes.add(new Class(typeIds.get(i), typeNames.get(i)));
         List<Vod> list = new ArrayList<>();
         try {
@@ -80,6 +91,14 @@ public class DoubanWsyzy extends Spider {
                 sort = extend.get("sort") == null ? "recommend" : extend.get("sort");
                 String area = extend.get("area") == null ? "全部" : extend.get("area");
                 cateUrl = siteUrl + "/movie/hot_gaia" + apikey + "&sort=" + sort + "&area=" + URLEncoder.encode(area, "UTF-8") + "&start=" + start + "&count=20";
+                break;
+            case "tv_domestic":
+            case "tv_american":
+            case "tv_japanese":
+            case "tv_korean":
+            case "tv_animation":
+                cateUrl = siteUrl + "/subject_collection/" + tid + "/items" + apikey + "&start=" + start + "&count=20";
+                itemKey = "subject_collection_items";
                 break;
             case "tv_hot":
                 String type = extend.get("type") == null ? "tv_hot" : extend.get("type");
@@ -174,53 +193,80 @@ public class DoubanWsyzy extends Spider {
             SpiderDebug.log("[豆瓣] detail id parse failed id=" + id + " err=" + e.getMessage());
         }
 
-        // 豆瓣详情元数据（无 _sig 实测可取）；失败不阻断播放匹配
-        JSONObject meta = fetchMeta(type, dbId);
-        if (meta == null && "movie".equals(type)) { meta = fetchMeta("tv", dbId); if (meta != null) type = "tv"; }
-        if (meta != null) {
-            if (title.isEmpty()) title = meta.optString("title");
-            if (year.isEmpty()) year = meta.optString("year");
+        // 豆瓣元数据与候选匹配并行（片名/年份在 id 里时）；慢的是网络跳数，不是类数量
+        String cacheKey = normalize(title) + "|" + year + "|" + type;
+        String matchId = title.isEmpty() ? null : MATCH_CACHE.get(cacheKey);
+        final String fTitle = title, fYear = year, fType = type, fDbId = dbId;
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        Future<JSONObject> metaFuture = pool.submit((Callable<JSONObject>) () -> {
+            JSONObject m = fetchMeta(fType, fDbId);
+            if (m == null && "movie".equals(fType)) m = fetchMeta("tv", fDbId);
+            return m;
+        });
+        Future<String[]> matchFuture = (matchId == null && !title.isEmpty())
+                ? pool.submit((Callable<String[]>) () -> matchWsyzy(fTitle, fYear, fType)) : null;
+        JSONObject meta = null;
+        String[] best = null;
+        try { meta = metaFuture.get(10, TimeUnit.SECONDS); } catch (Throwable e) {
+            SpiderDebug.log("[豆瓣] meta wait failed: " + e.getClass().getSimpleName());
         }
+        if (meta != null && title.isEmpty()) {
+            title = meta.optString("title");
+            if (year.isEmpty()) year = meta.optString("year");
+            cacheKey = normalize(title) + "|" + year + "|" + type;
+            matchId = MATCH_CACHE.get(cacheKey);
+            if (matchId == null && !title.isEmpty()) best = matchWsyzy(title, year, type);
+        } else if (matchFuture != null) {
+            try { best = matchFuture.get(15, TimeUnit.SECONDS); } catch (Throwable e) {
+                SpiderDebug.log("[豆瓣] match wait failed: " + e.getClass().getSimpleName());
+            }
+        }
+        pool.shutdownNow();
         if (title.isEmpty()) {
             SpiderDebug.log("[豆瓣] detail no title id=" + id);
             return Result.error("豆瓣条目信息缺失，无法匹配资源");
         }
-
-        String cacheKey = normalize(title) + "|" + year;
-        String matchId = MATCH_CACHE.get(cacheKey);
-        String matchName = "", matchYear = "";
-        if (matchId == null) {
-            String[] best = matchWsyzy(title, year);
-            if (best != null) {
-                matchId = best[0]; matchName = best[1]; matchYear = best[2];
-                MATCH_CACHE.put(cacheKey, matchId);
-            }
+        String matchName = "", matchYear = "", matchType = "";
+        if (matchId == null && best != null) {
+            matchId = best[0]; matchName = best[1]; matchYear = best[2]; matchType = best.length > 3 ? best[3] : "";
+            MATCH_CACHE.put(cacheKey, matchId);
         }
         if (matchId == null) {
-            SpiderDebug.log("[豆瓣] detail no match title=" + title + " year=" + year + " cost=" + (System.currentTimeMillis() - t0) + "ms");
+            SpiderDebug.log("[豆瓣] detail no match title=" + title + " year=" + year + " type=" + type + " cost=" + (System.currentTimeMillis() - t0) + "ms");
             Vod vod = new Vod(id, title, metaPic(meta), "资源站暂无此片");
             vod.setVodYear(year);
             applyMeta(vod, meta, false);
             return Result.get().vod(vod).msg("资源站暂无《" + title + "》，换个片名搜索试试").string();
         }
-        SpiderDebug.log("[豆瓣] detail match title=" + title + " year=" + year + " -> wsyzy id=" + matchId
-                + (matchName.isEmpty() ? " (cache)" : " name=" + matchName + " year=" + matchYear)
+        SpiderDebug.log("[豆瓣] detail match title=" + title + " year=" + year + " type=" + type + " -> wsyzy id=" + matchId
+                + (matchName.isEmpty() ? " (cache)" : " name=" + matchName + " year=" + matchYear + " typeName=" + matchType)
                 + " cost=" + (System.currentTimeMillis() - t0) + "ms");
 
-        String detail = wsyzy.detailContent(Arrays.asList(matchId));
-        if (meta == null) return detail;
-        try {
-            JSONObject root = new JSONObject(detail);
-            JSONArray list = root.optJSONArray("list");
-            if (list != null && list.length() > 0) {
-                JSONObject vod = list.getJSONObject(0);
-                applyMetaJson(vod, meta, title, year);
-                return root.toString();
-            }
-        } catch (Throwable e) {
-            SpiderDebug.log("[豆瓣] detail meta overlay failed: " + e.getMessage());
+        String[] cached = DETAIL_CACHE.get(matchId);
+        if (cached != null && System.currentTimeMillis() - Long.parseLong(cached[0]) < 180000) {
+            SpiderDebug.log("[豆瓣] detail cache hit id=" + matchId + " cost=" + (System.currentTimeMillis() - t0) + "ms");
+            return cached[1];
         }
-        return detail;
+        String detail = wsyzy.detailContent(Arrays.asList(matchId));
+        String result = detail;
+        if (meta != null) {
+            try {
+                JSONObject root = new JSONObject(detail);
+                JSONArray list = root.optJSONArray("list");
+                if (list != null && list.length() > 0) {
+                    JSONObject vod = list.getJSONObject(0);
+                    applyMetaJson(vod, meta, title, year);
+                    result = root.toString();
+                }
+            } catch (Throwable e) {
+                SpiderDebug.log("[豆瓣] detail meta overlay failed: " + e.getMessage());
+            }
+        }
+        if (result != null && result.contains("vod_play_url")) {
+            DETAIL_CACHE.put(matchId, new String[]{String.valueOf(System.currentTimeMillis()), result});
+        }
+        SpiderDebug.log("[豆瓣] detail done id=" + matchId + " cost=" + (System.currentTimeMillis() - t0) + "ms");
+        return result;
     }
 
     @Override
@@ -228,8 +274,10 @@ public class DoubanWsyzy extends Spider {
         return wsyzy.playerContent(flag, id, vipFlags);
     }
 
-    // 片名+年份在 Wsyzy 主源候选里打分选最优：归一化全等为主，年份消歧
-    private String[] matchWsyzy(String title, String year) {
+    // 片名+年份+类型在 Wsyzy 主源候选里打分选最优。
+    // 狂飙教训：精确条目在候选第 2 页，只查第 1 页时「包含+同年」凑够阈值选了同名电影。
+    // 故：候选翻页查全（并行）、包含匹配不给年份分永不单独达标、类型不一致直接排除。
+    private String[] matchWsyzy(String title, String year, String type) {
         List<String[]> candidates = new ArrayList<>(searchCandidates(title));
         String base = stripSeason(title);
         if (!base.equals(title)) candidates.addAll(searchCandidates(base));
@@ -244,12 +292,26 @@ public class DoubanWsyzy extends Spider {
             else if (name.equals(targetBase) || stripSeasonNorm(name).equals(targetBase)) score = 80;
             else if (name.contains(targetBase) || targetBase.contains(name)) score = 40;
             else continue;
-            if (!year.isEmpty() && !c[2].isEmpty()) score += year.equals(c[2]) ? 30 : -50;
+            String candType = c.length > 3 ? classifyType(c[3]) : "";
+            if (!candType.isEmpty() && !type.isEmpty() && !candType.equals(type)) {
+                SpiderDebug.log("[豆瓣] match reject type title=" + title + " want=" + type + " cand=" + c[1] + " typeName=" + c[3]);
+                continue;
+            }
+            if (score >= 80 && !year.isEmpty() && !c[2].isEmpty()) score += year.equals(c[2]) ? 30 : -50;
             if (score > bestScore) { bestScore = score; best = c; }
         }
         SpiderDebug.log("[豆瓣] match candidates=" + candidates.size() + " bestScore=" + bestScore
-                + (best == null ? "" : " best=" + best[1] + " year=" + best[2]));
+                + (best == null ? "" : " best=" + best[1] + " year=" + best[2] + " typeName=" + (best.length > 3 ? best[3] : "")));
         return bestScore >= 70 ? best : null;
+    }
+
+    // 资源站 type_name -> movie/tv；判不准返回空（不排除）
+    static String classifyType(String typeName) {
+        if (typeName == null || typeName.isEmpty()) return "";
+        if (typeName.contains("电影") || typeName.endsWith("片")) return "movie";
+        if (typeName.contains("剧") || typeName.contains("综艺") || typeName.contains("动漫")
+                || typeName.contains("动画") || typeName.contains("纪录") || typeName.contains("记录")) return "tv";
+        return "";
     }
 
     private static String stripSeason(String title) {
@@ -442,18 +504,33 @@ public class DoubanWsyzy extends Spider {
         return s.toLowerCase();
     }
 
-    // 自带候选搜索（与 Wsyzy 主源同一接口，videolist 带年份）；详情/播放仍委托 Wsyzy 原有逻辑
+    // 自带候选搜索（与 Wsyzy 主源同一接口，videolist 带年份/类型）；详情/播放仍委托 Wsyzy 原有逻辑。
+    // 第 1、2 页并行查（精确条目常被短剧挤到第 2 页），总页数更多且无精确命中时再补第 3 页。
     private List<String[]> searchCandidates(String title) {
         List<String[]> out = new ArrayList<>();
         try {
             String wd = URLEncoder.encode(title, "UTF-8");
-            JSONObject root = new JSONObject(OkHttp.string("http://caiji.jjzyapi.com/api.php/provide/vod?ac=videolist&wd=" + wd));
-            JSONArray list = root.optJSONArray("list");
-            if (list != null) {
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject it = list.getJSONObject(i);
-                    out.add(new String[]{it.optString("vod_id"), it.optString("vod_name"), it.optString("vod_year")});
+            String base = "http://caiji.jjzyapi.com/api.php/provide/vod?ac=videolist&wd=" + wd;
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            Future<JSONObject> f1 = pool.submit((Callable<JSONObject>) () -> new JSONObject(OkHttp.string(base)));
+            Future<JSONObject> f2 = pool.submit((Callable<JSONObject>) () -> new JSONObject(OkHttp.string(base + "&pg=2")));
+            JSONObject root = null;
+            try { root = f1.get(12, TimeUnit.SECONDS); } catch (Throwable e) {
+                SpiderDebug.log("[豆瓣] match candidates pg1 failed title=" + title + " err=" + e.getClass().getSimpleName());
+            }
+            int pagecount = root == null ? 1 : root.optInt("pagecount", 1);
+            addCandidates(out, root);
+            if (pagecount >= 2) {
+                try { addCandidates(out, f2.get(12, TimeUnit.SECONDS)); } catch (Throwable e) {
+                    SpiderDebug.log("[豆瓣] match candidates pg2 failed title=" + title + " err=" + e.getClass().getSimpleName());
                 }
+            }
+            pool.shutdownNow();
+            String target = normalize(title);
+            boolean exact = false;
+            for (String[] c : out) if (normalize(c[1]).equals(target)) { exact = true; break; }
+            if (!exact && pagecount >= 3) {
+                addCandidates(out, new JSONObject(OkHttp.string(base + "&pg=3")));
             }
         } catch (Throwable e) {
             SpiderDebug.log("[豆瓣] match candidates failed title=" + title + " err=" + e.getMessage());
@@ -466,7 +543,7 @@ public class DoubanWsyzy extends Spider {
                 if (list != null) {
                     for (int i = 0; i < list.length(); i++) {
                         JSONObject it = list.getJSONObject(i);
-                        out.add(new String[]{it.optString("id"), it.optString("name"), ""});
+                        out.add(new String[]{it.optString("id"), it.optString("name"), "", ""});
                     }
                 }
             } catch (Throwable e) {
@@ -474,5 +551,17 @@ public class DoubanWsyzy extends Spider {
             }
         }
         return out;
+    }
+
+    private static void addCandidates(List<String[]> out, JSONObject root) {
+        if (root == null) return;
+        JSONArray list = root.optJSONArray("list");
+        if (list == null) return;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject it = list.optJSONObject(i);
+            if (it == null) continue;
+            out.add(new String[]{it.optString("vod_id"), it.optString("vod_name"),
+                    it.optString("vod_year"), it.optString("type_name")});
+        }
     }
 }
