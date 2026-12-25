@@ -300,7 +300,6 @@ public class Wsyzy extends Spider {
         vod.setVodName(item.optString("vod_name"));
         vod.setVodPic(item.optString("vod_pic"));
         vod.setVodRemarks(item.optString("vod_remarks"));
-        vod.setVodYear(item.optString("vod_year"));
         return vod;
     }
 
@@ -313,51 +312,11 @@ public class Wsyzy extends Spider {
         return vod;
     }
 
-    // 包内可见：Douban 合并站点匹配共用。去空格/标点、剥尾部括号、季数中文数字转阿拉伯（第一季=第1季）
-    static String normalize(String name) {
+    private static String normalize(String name) {
         if (name == null) return "";
         String s = name.trim().replaceAll("[\\s　]+", "");
-        s = s.replaceAll("[（(][^（）()]*[）)]$", "");
-        s = s.replaceAll("[·・:：,，.。!！?？'\"“”‘’\\-—_~～/\\\\|]+", "");
-        String[] cn = {"一", "二", "三", "四", "五", "六", "七", "八", "九", "十"};
-        for (int i = 0; i < cn.length; i++) s = s.replace("第" + cn[i] + "季", "第" + (i + 1) + "季");
+        s = s.replaceAll("[（(][^（）()]*[）)]\\s*$", "");
         return s.toLowerCase();
-    }
-
-    // 包内可见：供 Douban 详情转换层按片名取主源候选（id, name, year），videolist 带年份可消歧
-    static List<String[]> searchCandidates(String title) {
-        List<String[]> out = new ArrayList<>();
-        try {
-            String wd = URLEncoder.encode(title, "UTF-8");
-            JSONObject root = new JSONObject(OkHttp.string(MAIN_API + "?ac=videolist&wd=" + wd));
-            JSONArray list = root.optJSONArray("list");
-            if (list != null) {
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject it = list.getJSONObject(i);
-                    if (isBlocked(it.optString("vod_name"))) continue;
-                    out.add(new String[]{it.optString("vod_id"), it.optString("vod_name"), it.optString("vod_year")});
-                }
-            }
-        } catch (Exception e) {
-            System.out.println("⚠️ [豆瓣匹配] 主源候选搜索失败: " + e.getMessage());
-        }
-        if (out.isEmpty()) {
-            try {
-                String wd = URLEncoder.encode(title, "UTF-8");
-                JSONObject root = new JSONObject(OkHttp.string(SEARCH_API + "&wd=" + wd));
-                JSONArray list = root.optJSONArray("list");
-                if (list != null) {
-                    for (int i = 0; i < list.length(); i++) {
-                        JSONObject it = list.getJSONObject(i);
-                        if (isBlocked(it.optString("name"))) continue;
-                        out.add(new String[]{it.optString("id"), it.optString("name"), ""});
-                    }
-                }
-            } catch (Exception e) {
-                System.out.println("⚠️ [豆瓣匹配] suggest 候选搜索失败: " + e.getMessage());
-            }
-        }
-        return out;
     }
 
     // 按 CLASS_PRIORITY 顺序把指定分类置顶，其余分类保持原相对顺序（稳定排序）

@@ -76,9 +76,17 @@
     },
     {
       "key": "Douban",
-      "name": "豆瓣推荐",
+      "name": " 豆瓣仅推荐",
       "type": 3,
       "api": "csp_Douban",
+      "searchable": 0,
+      "filterable": 1
+    },
+    {
+      "key": "DoubanWsyzy",
+      "name": "豆瓣推荐",
+      "type": 3,
+      "api": "csp_DoubanWsyzy",
       "searchable": 1,
       "filterable": 1
     },
