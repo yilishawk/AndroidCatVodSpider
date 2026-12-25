@@ -1286,7 +1286,9 @@ public class YspLive {
      * 周期约 2.4 秒只供约 50KB（约 170kbps），跟不上播放码率而卡顿；
      * 突发流本身约 0.4 秒即可取完，空窗全是 sleep 造成的。
      * 新版：生产者线程连续取突发流（EOF 立即重连、零间隔）入队，
-     * 播放器从队列消费；起播先攒约 4 秒媒体缓冲再供流抗抖动。
+     * 播放器从队列消费；起播先攒约 8 秒媒体缓冲，并按媒体时间戳
+     * 匀速供流（不让播放器瞬间抽干队列追到直播边缘），队列水位
+     * 保持约 6-8 秒吸收突发供流抖动；生产者领先超 9 秒时节流。
      * 取票仍走缓存票据（约 2 次/分钟），重连不打 api，不加重限流。
      * 重叠窗口去重：音/视频分别记已转发时间戳水位，只转发水位之后
      * 的标签；同水位标签用内容哈希区分重复与同刻不同帧。时间戳为
@@ -1296,8 +1298,9 @@ public class YspLive {
      */
     private static class PhoenixRelay extends InputStream {
         private static final int QUEUE_CAP_BYTES = 6 * 1024 * 1024;
-        private static final long PREBUFFER_MEDIA_MS = 4_000L;
-        private static final long PREBUFFER_MAX_WAIT_MS = 8_000L;
+        private static final long PREBUFFER_MEDIA_MS = 8_000L;
+        private static final long PREBUFFER_MAX_WAIT_MS = 15_000L;
+        private static final long PRODUCER_THROTTLE_AHEAD_MS = 9_000L;
 
         private final String slug;
         private final String liveId;
@@ -1315,9 +1318,11 @@ public class YspLive {
         private int reconnects;
         private String endReason = "upstream-fail";
         private volatile InputStream upstream;
-        private long firstQueuedTs = -1;
-        private long lastQueuedTs = -1;
-        private long lastServedTs = -1;
+        private volatile long firstQueuedTs = -1;
+        private volatile long lastQueuedTs = -1;
+        private volatile long lastServedTs = -1;
+        private long serveBaseTs = -1; // 匀速供流基准：首个供出标签的媒体时间戳
+        private long serveBaseWall = -1; // 对应的墙钟时刻
         // 去重水位：下标 0=音频(8) 1=视频(9)，值为已转发最大标签时间戳
         private final long[] watermark = {-1L, -1L};
         @SuppressWarnings("unchecked")
@@ -1420,6 +1425,49 @@ public class YspLive {
             return true;
         }
 
+        /** 队列领先播放的媒体时长（毫秒）；未供流时以首个入队标签为基准。 */
+        private long aheadMs() {
+            long base = lastServedTs >= 0 ? lastServedTs : firstQueuedTs;
+            if (lastQueuedTs < 0 || base < 0) return 0;
+            return Math.max(0, (int) (lastQueuedTs - base));
+        }
+
+        /** 生产者已领先约 9 秒时暂停取新突发流，避免队列无限积压变陈旧。 */
+        private void throttleProducer() {
+            while (!closed && prebuffered && aheadMs() > PRODUCER_THROTTLE_AHEAD_MS) {
+                try { Thread.sleep(250L); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt(); return;
+                }
+            }
+        }
+
+        /**
+         * 按媒体时间戳匀速供流：标签的媒体时刻未到就不供出。
+         * 否则播放器会把预缓冲瞬间抽干、追到直播边缘，之后上游
+         * 突发抖动直接变成卡顿（日志 aheadMs 长期为 0）。
+         * 时间戳跳变（上游缺口/时钟重置）时重基，不人为插入冻结。
+         */
+        private void pace(byte[] chunk) {
+            long ts = tagTs(chunk);
+            if (ts < 0) return;
+            long now = System.currentTimeMillis();
+            if (serveBaseTs < 0) { serveBaseTs = ts; serveBaseWall = now; return; }
+            long mediaMs = (int) (ts - serveBaseTs);
+            if (mediaMs < 0) return;
+            long delay = serveBaseWall + mediaMs - now;
+            if (delay > 2_500L) { // 媒体时间跳变：重基到当前时刻立即供出
+                serveBaseTs = ts;
+                serveBaseWall = now;
+                return;
+            }
+            while (delay > 0 && !closed) {
+                try { Thread.sleep(Math.min(delay, 100L)); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt(); return;
+                }
+                delay = serveBaseWall + mediaMs - System.currentTimeMillis();
+            }
+        }
+
         private boolean enqueue(byte[] chunk) {
             synchronized (queue) {
                 while (!closed && queuedBytes > QUEUE_CAP_BYTES) {
@@ -1464,6 +1512,8 @@ public class YspLive {
                     long burstForwarded0 = forwardedTags;
                     try {
                         if (in == null) {
+                            throttleProducer();
+                            if (closed) break;
                             YspHttp.StreamResult next = phOpenBurst(slug, liveId);
                             in = next.stream;
                             reconnects++;
@@ -1532,7 +1582,7 @@ public class YspLive {
             }
         }
 
-        /** 起播攒缓冲：队列媒体跨度达约 4 秒（或等满 8 秒/生产者结束）才开始供流。 */
+        /** 起播攒缓冲：队列媒体跨度达约 8 秒（或等满 15 秒/生产者结束）才开始供流。 */
         private void awaitPrebuffer() {
             long deadline = System.currentTimeMillis() + PREBUFFER_MAX_WAIT_MS;
             synchronized (queue) {
@@ -1578,21 +1628,21 @@ public class YspLive {
                 if (ts >= 0 && (lastServedTs < 0 || (int) (ts - lastServedTs) > 0))
                     lastServedTs = ts;
                 queue.notifyAll();
-                long now = System.currentTimeMillis();
-                if (now - lastLogAt >= 10_000L) {
-                    long rateKbps = (served - lastLogServed) * 8 / Math.max(1, now - lastLogAt);
-                    long aheadMs = (lastQueuedTs >= 0 && lastServedTs >= 0)
-                            ? Math.max(0, (int) (lastQueuedTs - lastServedTs)) : 0;
-                    SpiderDebug.log("[YSP] phoenix supply ref=" + slug + " rateKbps=" + rateKbps
-                            + " queuedKB=" + (queuedBytes / 1024) + " aheadMs=" + aheadMs
-                            + " droppedTags=" + droppedTags
-                            + " wmA=" + watermark[0] + " wmV=" + watermark[1]
-                            + " reconnects=" + reconnects);
-                    lastLogAt = now;
-                    lastLogServed = served;
-                }
-                return true;
             }
+            // 匀速供流在锁外等待，避免阻塞生产者入队
+            pace(buf);
+            long now = System.currentTimeMillis();
+            if (now - lastLogAt >= 10_000L) {
+                long rateKbps = (served - lastLogServed) * 8 / Math.max(1, now - lastLogAt);
+                SpiderDebug.log("[YSP] phoenix supply ref=" + slug + " rateKbps=" + rateKbps
+                        + " queuedKB=" + (queuedBytes / 1024) + " aheadMs=" + aheadMs()
+                        + " droppedTags=" + droppedTags
+                        + " wmA=" + watermark[0] + " wmV=" + watermark[1]
+                        + " reconnects=" + reconnects);
+                lastLogAt = now;
+                lastLogServed = served;
+            }
+            return true;
         }
 
         @Override
@@ -1642,7 +1692,7 @@ public class YspLive {
             }
             int generation = phNextGeneration(e.slug);
             YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v4-dedup-backoff ticket-cache");
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v5-paced-buffer ticket-cache");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
             return new Object[]{200, "video/x-flv",
