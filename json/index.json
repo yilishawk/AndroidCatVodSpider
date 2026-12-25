@@ -76,10 +76,10 @@
     },
     {
       "key": "Douban",
-      "name": " 豆瓣仅推荐",
+      "name": "豆瓣推荐",
       "type": 3,
       "api": "csp_Douban",
-      "searchable": 0,
+      "searchable": 1,
       "filterable": 1
     },
     {
