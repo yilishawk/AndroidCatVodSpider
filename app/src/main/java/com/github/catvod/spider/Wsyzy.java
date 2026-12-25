@@ -20,6 +20,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -45,7 +47,7 @@ public class Wsyzy extends Spider {
     private static final ExtraSource[] SOURCES = {
             new ExtraSource("备芒果", "https://caiji.mgzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD),
             new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod",                SearchMode.PROVIDE_VOD),
-            new ExtraSource("备电影天堂", "https://api.dyttcj.com", SearchMode.SUGGEST, "/from/dyttm3u8"),
+            new ExtraSource("备电影天堂", "https://api.dyttcj.com/api.php/provide/vod/from/dyttm3u8", SearchMode.PROVIDE_VOD), // suggest 前20无精确条目（如狂飙），videolist/detail 可命中
             new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php",                    SearchMode.PROVIDE_VOD),
             new ExtraSource("备暴风", "https://bfzyapi.com/api.php/provide/vod",                SearchMode.PROVIDE_VOD), // 无尽 wd 搜索被源站忽略，2026-12-25 换暴风
             new ExtraSource("备红牛", "https://www.hongniuzy2.com/api.php/provide/vod/from/hnm3u8", SearchMode.PROVIDE_VOD), // 官网域名无采集接口，接口域名 hongniuzy2.com
@@ -70,7 +72,10 @@ public class Wsyzy extends Spider {
     private static final boolean BLOCK_CLOUD = true;
 
     // 副接口整体超时（毫秒）：所有副源并发，总等待不超过此值，慢源直接放弃不拖详情
-    private static final int EXTRA_TIMEOUT_MS = 2500;
+    private static final int EXTRA_TIMEOUT_MS = 4500;
+
+    // 副源搜索最多翻页数：精确条目常不在第1页（狂飙在巨浪第2页、红牛第4页）
+    private static final int EXTRA_MAX_PAGES = 4;
 
     // 运行时副源列表 = 内置 SOURCES + 配置 ext 追加（见 init）
     private static volatile ExtraSource[] sources = SOURCES;
@@ -105,6 +110,12 @@ public class Wsyzy extends Spider {
             this.mode = mode;
             this.detailPath = detailPath == null ? "" : detailPath;
         }
+    }
+
+    private static class ExtraResult {
+        final String label;
+        final List<String[]> lines;
+        ExtraResult(String label, List<String[]> lines) { this.label = label; this.lines = lines; }
     }
 
     /**
@@ -222,26 +233,40 @@ public class Wsyzy extends Spider {
         // 并发查所有副接口，整体截止 EXTRA_TIMEOUT_MS（旧版逐个 get 3 秒，慢源叠加拖详情）
         String year = item.optString("vod_year");
         String typeName = item.optString("type_name");
+        int mainLines = fromList.size();
         ExtraSource[] srcs = sources;
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, srcs.length));
-        List<Future<List<String[]>>> futures = new ArrayList<>();
+        // 按完成顺序收集：旧版按源顺序逐个 get，排前面的慢源吃掉截止时间后，
+        // 后面已完成的源也被 break 丢弃（狂飙只剩主源一条的元凶）
+        CompletionService<ExtraResult> completion = new ExecutorCompletionService<>(pool);
         for (ExtraSource src : srcs) {
-            futures.add(pool.submit((Callable<List<String[]>>) () -> searchExtra(src, title, year, typeName)));
+            completion.submit((Callable<ExtraResult>) () -> searchExtra(src, title, year, typeName));
         }
         long deadline = System.currentTimeMillis() + EXTRA_TIMEOUT_MS;
-        for (Future<List<String[]>> f : futures) {
+        int collected = 0;
+        while (collected < srcs.length) {
+            long remain = deadline - System.currentTimeMillis();
+            if (remain <= 0) break;
             try {
-                long remain = deadline - System.currentTimeMillis();
-                if (remain <= 0) break;
-                for (String[] pair : f.get(remain, TimeUnit.MILLISECONDS)) {
+                Future<ExtraResult> f = completion.poll(remain, TimeUnit.MILLISECONDS);
+                if (f == null) break;
+                collected++;
+                ExtraResult r = f.get();
+                for (String[] pair : r.lines) {
                     fromList.add(pair[0]);
                     urlList.add(pair[1]);
                 }
             } catch (Exception e) {
-                System.out.println("⚠️ [多源] 副接口超时/失败: " + e.getMessage());
+                collected++;
+                SpiderDebug.log("[Wsyzy] extra collect fail err=" + e.getMessage());
             }
         }
+        if (collected < srcs.length) {
+            SpiderDebug.log("[Wsyzy] extra deadline title=" + title + " collected=" + collected + "/" + srcs.length);
+        }
         pool.shutdownNow();
+        SpiderDebug.log("[Wsyzy] detail title=" + title + " mainLines=" + mainLines
+                + " totalLines=" + fromList.size() + " from=" + fromList);
 
         vod.setVodPlayFrom(String.join("$$$", fromList));
         vod.setVodPlayUrl(String.join("$$$", urlList));
@@ -390,22 +415,17 @@ public class Wsyzy extends Spider {
         classes.addAll(sortedClasses);
     }
 
-    // 副源匹配：同名候选按类型一致+年份一致打分选最优，避免电视剧补到同名电影线路
-    private static List<String[]> searchExtra(ExtraSource src, String title, String year, String typeName) {
+    // 副源匹配：同名候选按类型一致+年份一致打分选最优，避免电视剧补到同名电影线路。
+    // PROVIDE_VOD 用 ac=detail&wd= 一次拿搜索+线路（省一跳详情），精确条目不在第1页时
+    // 并行补查第2..EXTRA_MAX_PAGES 页（狂飙：巨浪第2页、红牛第4页，旧版只查第1页全漏）。
+    private static ExtraResult searchExtra(ExtraSource src, String title, String year, String typeName) {
         List<String[]> out = new ArrayList<>();
+        long start = System.currentTimeMillis();
+        String reason = "no-exact";
         try {
             String wd = URLEncoder.encode(title, "UTF-8");
             String target = normalize(title);
             String wantType = DoubanWsyzy.classifyType(typeName);
-
-            if (src.mode == SearchMode.APIJSON_DETAIL) {
-                String url = src.baseUrl + "?wd=" + wd + "&ac=detail";
-                JSONObject obj = new JSONObject(OkHttp.string(url));
-                JSONArray list = obj.optJSONArray("list");
-                JSONObject best = pickBest(list, target, year, wantType, "vod_name");
-                if (best != null) addLines(out, best, src.label);
-                return out;
-            }
 
             if (src.mode == SearchMode.SUGGEST) {
                 String suggestUrl = src.baseUrl + "/index.php/ajax/suggest.html?mid=1&wd=" + wd;
@@ -418,31 +438,70 @@ public class Wsyzy extends Spider {
                         String detailBase = src.baseUrl + "/api.php/provide/vod" + src.detailPath;
                         JSONObject dObj = new JSONObject(OkHttp.string(detailBase + "?ac=detail&ids=" + it.optString("id")));
                         JSONArray dList = dObj.optJSONArray("list");
-                        if (dList == null || dList.length() == 0) continue;
+                        if (dList == null || dList.length() == 0) { reason = "detail-empty"; continue; }
                         JSONObject extraVod = dList.getJSONObject(0);
-                        if (!typeOk(extraVod, wantType)) {
-                            SpiderDebug.log("[Wsyzy] extra reject type src=" + src.label + " title=" + title
-                                    + " candType=" + extraVod.optString("type_name"));
-                            continue;
-                        }
+                        if (!typeOk(extraVod, wantType)) { reason = "type-reject:" + extraVod.optString("type_name"); continue; }
                         addLines(out, extraVod, src.label);
+                        reason = out.isEmpty() ? "lines-filtered" : "hit";
                         break;
                     }
                 }
             } else {
-                JSONObject obj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=videolist&wd=" + wd));
-                JSONArray list = obj.optJSONArray("list");
-                JSONObject best = pickBest(list, target, year, wantType, "vod_name");
+                // PROVIDE_VOD / APIJSON_DETAIL：ac=detail&wd= 搜索结果自带线路
+                // 第1、2页并行查（精确条目常在第2页，串行翻页太慢），还没有再补第3、4页
+                JSONObject best = searchExtraPages(src, wd, target, year, wantType, 1, 2);
+                if (best == null) {
+                    best = searchExtraPages(src, wd, target, year, wantType, 3, EXTRA_MAX_PAGES);
+                }
                 if (best != null) {
-                    JSONObject dObj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&ids=" + best.optString("vod_id")));
-                    JSONArray dList = dObj.optJSONArray("list");
-                    if (dList != null && dList.length() > 0) addLines(out, dList.getJSONObject(0), src.label);
+                    if (best.optString("vod_play_url").isEmpty()) {
+                        // 个别源 detail&wd 不带线路，回退按 id 查详情
+                        JSONObject dObj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&ids=" + best.optString("vod_id")));
+                        JSONArray dList = dObj.optJSONArray("list");
+                        if (dList != null && dList.length() > 0) best = dList.getJSONObject(0);
+                    }
+                    addLines(out, best, src.label);
+                    reason = out.isEmpty() ? "lines-filtered" : "hit";
                 }
             }
         } catch (Exception e) {
-            System.out.println("❌ [多源] " + src.label + " 查询异常: " + e.getMessage());
+            reason = "error:" + e.getClass().getSimpleName() + ":" + e.getMessage();
         }
-        return out;
+        SpiderDebug.log("[Wsyzy] extra src=" + src.label + " title=" + title + " lines=" + out.size()
+                + " reason=" + reason + " cost=" + (System.currentTimeMillis() - start) + "ms");
+        return new ExtraResult(src.label, out);
+    }
+
+    // 并行查 fromPage..toPage 页，返回最优精确候选（无则 null）
+    private static JSONObject searchExtraPages(ExtraSource src, String wd, String target,
+                                               String year, String wantType, int fromPage, int toPage) {
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, toPage - fromPage + 1));
+        try {
+            List<Future<JSONObject>> futures = new ArrayList<>();
+            for (int pg = fromPage; pg <= toPage; pg++) {
+                final int page = pg;
+                futures.add(pool.submit((Callable<JSONObject>) () -> {
+                    JSONObject obj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&wd=" + wd + "&pg=" + page));
+                    return pickBest(obj.optJSONArray("list"), target, year, wantType, "vod_name");
+                }));
+            }
+            JSONObject best = null;
+            int bestScore = -1;
+            for (Future<JSONObject> f : futures) {
+                try {
+                    JSONObject cand = f.get(EXTRA_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    if (cand == null) continue;
+                    int score = year.isEmpty() || cand.optString("vod_year").isEmpty() ? 0
+                            : (year.equals(cand.optString("vod_year")) ? 10 : -10);
+                    if (score > bestScore) { bestScore = score; best = cand; }
+                } catch (Exception e) {
+                    SpiderDebug.log("[Wsyzy] extra page fail src=" + src.label + " err=" + e.getMessage());
+                }
+            }
+            return best;
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static boolean typeOk(JSONObject vod, String wantType) {
