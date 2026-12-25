@@ -1176,32 +1176,82 @@ public class YspLive {
         throw last != null ? last : new Exception("phoenix open failed");
     }
 
-    /** FLV 标签级拼接流：上游 EOF/超时自动重连续传，直到客户端断开或被新请求顶掉。 */
+    /**
+     * FLV 标签级拼接流（流水线版）。
+     * 旧版拉取式中继在每次突发流正常 EOF 后固定 sleep 2 秒再重连，
+     * 周期约 2.4 秒只供约 50KB（约 170kbps），跟不上播放码率而卡顿；
+     * 突发流本身约 0.4 秒即可取完，空窗全是 sleep 造成的。
+     * 新版：生产者线程连续取突发流（EOF 立即重连、零间隔）入队，
+     * 播放器从队列消费；起播先攒约 4 秒媒体缓冲再供流抗抖动。
+     * 取票仍走缓存票据（约 2 次/分钟），重连不打 api，不加重限流。
+     */
     private static class PhoenixRelay extends InputStream {
+        private static final int QUEUE_CAP_BYTES = 6 * 1024 * 1024;
+        private static final long PREBUFFER_MEDIA_MS = 4_000L;
+        private static final long PREBUFFER_MAX_WAIT_MS = 8_000L;
+
         private final String slug;
         private final String liveId;
         private final int generation;
         private final long startAt = System.currentTimeMillis();
-        private InputStream in;
+        private final java.util.ArrayDeque<byte[]> queue = new java.util.ArrayDeque<>();
+        private long queuedBytes;
         private byte[] buf = new byte[0];
         private int pos;
-        private boolean firstBurst = true;
-        private boolean headerPending;
         private volatile boolean closed;
+        private volatile boolean producerDone;
         private boolean ended;
+        private boolean prebuffered;
         private long served;
         private int reconnects;
         private String endReason = "upstream-fail";
+        private volatile InputStream upstream;
+        private long firstQueuedTs = -1;
+        private long lastQueuedTs = -1;
+        private long lastServedTs = -1;
+        private long lastLogAt = System.currentTimeMillis();
+        private long lastLogServed;
 
-        PhoenixRelay(String slug, String liveId, int generation, InputStream first) {
+        PhoenixRelay(String slug, String liveId, int generation, final InputStream first) {
             this.slug = slug;
             this.liveId = liveId;
             this.generation = generation;
-            this.in = first;
-            this.headerPending = true;
+            Thread producer = new Thread(new Runnable() {
+                @Override public void run() { produce(first); }
+            }, "phoenix-relay-" + slug);
+            producer.setDaemon(true);
+            producer.start();
         }
 
-        private boolean readFully(byte[] dst, int off, int len) throws IOException {
+        private static long tagTs(byte[] tag) {
+            if (tag.length < 11) return -1;
+            int type = tag[0] & 0xFF;
+            if (type != 8 && type != 9) return -1;
+            return ((tag[4] & 0xFF) << 16) | ((tag[5] & 0xFF) << 8) | (tag[6] & 0xFF)
+                    | ((long) (tag[7] & 0xFF) << 24);
+        }
+
+        private boolean enqueue(byte[] chunk) {
+            synchronized (queue) {
+                while (!closed && queuedBytes > QUEUE_CAP_BYTES) {
+                    try { queue.wait(1_000L); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt(); return false;
+                    }
+                }
+                if (closed) return false;
+                queue.addLast(chunk);
+                queuedBytes += chunk.length;
+                long ts = tagTs(chunk);
+                if (ts >= 0) {
+                    if (firstQueuedTs < 0) firstQueuedTs = ts;
+                    if (ts > lastQueuedTs) lastQueuedTs = ts;
+                }
+                queue.notifyAll();
+                return true;
+            }
+        }
+
+        private boolean readFully(InputStream in, byte[] dst, int off, int len) throws IOException {
             int got = 0;
             while (got < len) {
                 int n = in.read(dst, off + got, len - got);
@@ -1211,68 +1261,139 @@ public class YspLive {
             return true;
         }
 
-        /** 填充下一个要发给播放器的块；false 表示流结束。 */
-        private boolean fill() {
-            while (!closed && !ended) {
-                try {
-                    if (in == null) {
-                        if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
-                        YspHttp.StreamResult next = phOpenBurst(slug, liveId);
-                        in = next.stream;
-                        headerPending = true;
-                        reconnects++;
-                    }
-                    if (headerPending) {
-                        byte[] header = new byte[13];
-                        if (!readFully(header, 0, 13) || header[0] != 'F' || header[1] != 'L' || header[2] != 'V') {
-                            throw new IOException("phoenix burst bad header");
+        private void produce(InputStream first) {
+            InputStream in = first;
+            boolean firstBurst = true;
+            long backoffMs = 500L;
+            try {
+                while (!closed) {
+                    if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
+                    long burstStart = System.currentTimeMillis();
+                    long burstBytes = 0;
+                    try {
+                        if (in == null) {
+                            YspHttp.StreamResult next = phOpenBurst(slug, liveId);
+                            in = next.stream;
+                            reconnects++;
                         }
-                        headerPending = false;
+                        upstream = in;
+                        byte[] header = new byte[13];
+                        if (!readFully(in, header, 0, 13) || header[0] != 'F' || header[1] != 'L' || header[2] != 'V')
+                            throw new IOException("phoenix burst bad header");
                         if (firstBurst) {
                             firstBurst = false;
-                            buf = header; pos = 0;
-                            return true;
+                            if (!enqueue(header)) break;
+                            burstBytes += header.length;
                         }
-                        continue;
+                        while (!closed) {
+                            byte[] tagHead = new byte[11];
+                            if (!readFully(in, tagHead, 0, 11)) break; // 突发流正常 EOF
+                            int type = tagHead[0] & 0xFF;
+                            int size = ((tagHead[1] & 0xFF) << 16) | ((tagHead[2] & 0xFF) << 8) | (tagHead[3] & 0xFF);
+                            if (size < 0 || size > 4 * 1024 * 1024)
+                                throw new IOException("phoenix burst bad tag size " + size);
+                            byte[] tag = new byte[11 + size + 4];
+                            System.arraycopy(tagHead, 0, tag, 0, 11);
+                            if (!readFully(in, tag, 11, size + 4)) break; // 末尾残缺标签丢弃
+                            // 重连突发流的脚本标签与音视频序列头不重复发，避免播放器重置
+                            if (reconnects > 0 && size >= 2) {
+                                int b0 = tag[11] & 0xFF, b1 = tag[12] & 0xFF;
+                                if (type == 18 || (type == 8 && b0 == 0xAF && b1 == 0x00)
+                                        || (type == 9 && b0 == 0x17 && b1 == 0x00)) continue;
+                            }
+                            if (!enqueue(tag)) break;
+                            burstBytes += tag.length;
+                        }
+                        // 正常 EOF：立即重连下一突发流，不 sleep（旧版 2 秒空窗是卡顿主因）
+                        SpiderDebug.log("[YSP] phoenix burst end ref=" + slug + " reason=eof"
+                                + " burstBytes=" + burstBytes
+                                + " burstMs=" + (System.currentTimeMillis() - burstStart)
+                                + " queuedKB=" + (queuedBytes / 1024)
+                                + " reconnects=" + reconnects);
+                        backoffMs = 500L;
+                    } catch (Exception ex) {
+                        if (closed) { endReason = "client-close"; break; }
+                        if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
+                        SpiderDebug.log("[YSP] phoenix burst fail ref=" + slug + " err=" + ex.getMessage()
+                                + " queuedKB=" + (queuedBytes / 1024) + " reconnects=" + reconnects);
+                        // 真失败才退避；api 限流冷却等冷却结束（上限 70 秒），不连打
+                        long wait = ex instanceof PhoenixCooldown
+                                ? Math.min(((PhoenixCooldown) ex).waitMs + 500L, 70_000L) : backoffMs;
+                        backoffMs = Math.min(backoffMs * 2, 4_000L);
+                        try { Thread.sleep(wait); } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt(); break;
+                        }
+                    } finally {
+                        if (in != null) { try { in.close(); } catch (Exception ignored) { } in = null; }
+                        upstream = null;
                     }
-                    byte[] tagHead = new byte[11];
-                    if (!readFully(tagHead, 0, 11)) throw new IOException("phoenix burst eof");
-                    int type = tagHead[0] & 0xFF;
-                    int size = ((tagHead[1] & 0xFF) << 16) | ((tagHead[2] & 0xFF) << 8) | (tagHead[3] & 0xFF);
-                    if (size < 0 || size > 4 * 1024 * 1024) throw new IOException("phoenix burst bad tag size " + size);
-                    byte[] tag = new byte[11 + size + 4];
-                    System.arraycopy(tagHead, 0, tag, 0, 11);
-                    if (!readFully(tag, 11, size + 4)) throw new IOException("phoenix burst eof mid-tag");
-                    // 重连突发流的脚本标签与音视频序列头不重复发，避免播放器重置
-                    if (reconnects > 0 && size >= 2) {
-                        int b0 = tag[11] & 0xFF, b1 = tag[12] & 0xFF;
-                        if (type == 18 || (type == 8 && b0 == 0xAF && b1 == 0x00)
-                                || (type == 9 && b0 == 0x17 && b1 == 0x00)) continue;
-                    }
-                    buf = tag; pos = 0;
-                    return true;
-                } catch (Exception ex) {
-                    SpiderDebug.log("[YSP] phoenix burst end ref=" + slug + " reason=" + ex.getMessage()
-                            + " served=" + served + " reconnects=" + reconnects);
-                    if (in != null) { try { in.close(); } catch (Exception ignored) { } in = null; }
-                    if (closed) { endReason = "client-close"; break; }
-                    if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
-                    // api 限流冷却期内等冷却结束再续（上限 70 秒），不连打加重限流；
-                    // 其他失败间隔 2 秒。等待期间播放器靠已有缓冲，流不断开。
-                    long wait = ex instanceof PhoenixCooldown
-                            ? Math.min(((PhoenixCooldown) ex).waitMs + 500L, 70_000L) : 2_000L;
-                    try { Thread.sleep(wait); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
-                    if (closed) { endReason = "client-close"; break; }
-                    if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
+                }
+            } finally {
+                synchronized (queue) {
+                    producerDone = true;
+                    queue.notifyAll();
                 }
             }
-            if (!ended) {
-                ended = true;
-                SpiderDebug.log("[YSP] phoenix relay end ref=" + slug + " reason=" + endReason
-                        + " bytes=" + served + " durMs=" + (System.currentTimeMillis() - startAt)
-                        + " reconnects=" + reconnects);
+        }
+
+        /** 起播攒缓冲：队列媒体跨度达约 4 秒（或等满 8 秒/生产者结束）才开始供流。 */
+        private void awaitPrebuffer() {
+            long deadline = System.currentTimeMillis() + PREBUFFER_MAX_WAIT_MS;
+            synchronized (queue) {
+                while (!closed && !producerDone && System.currentTimeMillis() < deadline) {
+                    long span = (firstQueuedTs >= 0 && lastQueuedTs > firstQueuedTs)
+                            ? lastQueuedTs - firstQueuedTs : 0;
+                    if (span >= PREBUFFER_MEDIA_MS) break;
+                    try { queue.wait(200L); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt(); break;
+                    }
+                }
             }
-            return false;
+            long span = (firstQueuedTs >= 0 && lastQueuedTs > firstQueuedTs)
+                    ? lastQueuedTs - firstQueuedTs : 0;
+            SpiderDebug.log("[YSP] phoenix prebuffer ref=" + slug + " mediaMs=" + span
+                    + " queuedKB=" + (queuedBytes / 1024)
+                    + " waitMs=" + (System.currentTimeMillis() - startAt));
+        }
+
+        private boolean fill() {
+            if (!prebuffered) { prebuffered = true; awaitPrebuffer(); }
+            synchronized (queue) {
+                while (queue.isEmpty()) {
+                    if (closed || producerDone) {
+                        if (!ended) {
+                            ended = true;
+                            if (closed) endReason = "client-close";
+                            SpiderDebug.log("[YSP] phoenix relay end ref=" + slug + " reason=" + endReason
+                                    + " bytes=" + served
+                                    + " durMs=" + (System.currentTimeMillis() - startAt)
+                                    + " reconnects=" + reconnects);
+                        }
+                        return false;
+                    }
+                    try { queue.wait(1_000L); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt(); return false;
+                    }
+                }
+                buf = queue.pollFirst();
+                queuedBytes -= buf.length;
+                pos = 0;
+                long ts = tagTs(buf);
+                if (ts > lastServedTs) lastServedTs = ts;
+                queue.notifyAll();
+                long now = System.currentTimeMillis();
+                if (now - lastLogAt >= 10_000L) {
+                    long rateKbps = (served - lastLogServed) * 8 / Math.max(1, now - lastLogAt);
+                    long aheadMs = (lastQueuedTs >= 0 && lastServedTs >= 0)
+                            ? lastQueuedTs - lastServedTs : 0;
+                    SpiderDebug.log("[YSP] phoenix supply ref=" + slug + " rateKbps=" + rateKbps
+                            + " queuedKB=" + (queuedBytes / 1024) + " aheadMs=" + aheadMs
+                            + " reconnects=" + reconnects);
+                    lastLogAt = now;
+                    lastLogServed = served;
+                }
+                return true;
+            }
         }
 
         @Override
@@ -1299,9 +1420,9 @@ public class YspLive {
         public void close() {
             closed = true;
             endReason = "client-close";
-            InputStream cur = in;
-            in = null;
+            InputStream cur = upstream;
             if (cur != null) { try { cur.close(); } catch (Exception ignored) { } }
+            synchronized (queue) { queue.notifyAll(); }
             if (!ended) {
                 ended = true;
                 SpiderDebug.log("[YSP] phoenix relay end ref=" + slug + " reason=client-close"
@@ -1322,7 +1443,7 @@ public class YspLive {
             }
             int generation = phNextGeneration(e.slug);
             YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=flv-splice ticket-cache");
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v2 ticket-cache");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
             return new Object[]{200, "video/x-flv",
