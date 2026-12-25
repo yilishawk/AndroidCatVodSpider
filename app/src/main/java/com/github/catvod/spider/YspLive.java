@@ -1038,7 +1038,12 @@ public class YspLive {
     private static long phLastApiAt;
     private static long phCooldownUntil;
     private static long phCooldownMs = 60_000L;
+    private static long phNetCooldownMs = 10_000L;
+    private static long phLastTicketFetchAt;
+    private static final long PH_TICKET_MIN_INTERVAL_MS = 10_000L;
     private static final Map<String, Object[]> PH_TICKET = new HashMap<>(); // liveId -> {url, expiryMs}
+    // liveId -> {连续 stream 403/网络失败次数, 冷却截止时刻, 下次冷却时长}
+    private static final Map<String, long[]> PH_STREAM_STATE = new HashMap<>();
     private static final Map<String, Object[]> PH_DETAIL = new HashMap<>(); // liveId -> {available, atMs}
 
     private static class PhoenixCooldown extends Exception {
@@ -1055,7 +1060,19 @@ public class YspLive {
                 try { Thread.sleep(pace); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
             }
             phLastApiAt = System.currentTimeMillis();
-            YspHttp.Result r = YspHttp.get("https://api.fengshows.cn/" + path, phHeaders(), 15_000L);
+            YspHttp.Result r;
+            try {
+                r = YspHttp.get("https://api.fengshows.cn/" + path, phHeaders(), 15_000L);
+            } catch (Exception e) {
+                // DNS/网络失败同样退避冷却：旧版每约 4 秒重试一次解析，
+                // 既打不通也刷日志；冷却 10 秒起翻倍、上限 60 秒，
+                // 期间中继暂停重连（PhoenixCooldown），不连打 api。
+                phCooldownUntil = System.currentTimeMillis() + phNetCooldownMs;
+                SpiderDebug.log("[YSP] phoenix api net fail err=" + e.getMessage()
+                        + " cooldown=" + (phNetCooldownMs / 1000) + "s");
+                phNetCooldownMs = Math.min(phNetCooldownMs * 2, 60_000L);
+                throw new PhoenixCooldown(phCooldownUntil - System.currentTimeMillis());
+            }
             if (r.code == 403 || r.code == 429) {
                 phCooldownUntil = System.currentTimeMillis() + phCooldownMs;
                 SpiderDebug.log("[YSP] phoenix api http " + r.code + " cooldown=" + (phCooldownMs / 1000) + "s");
@@ -1064,6 +1081,7 @@ public class YspLive {
             }
             if (r.code < 200 || r.code >= 300) throw new Exception("phoenix api http " + r.code);
             phCooldownMs = 60_000L;
+            phNetCooldownMs = 10_000L;
             JSONObject body = new JSONObject(r.text());
             if (body.has("status") && !"0".equals(String.valueOf(body.opt("status"))))
                 throw new Exception("phoenix api status " + body.opt("status"));
@@ -1072,12 +1090,29 @@ public class YspLive {
         }
     }
 
-    /** 取签名地址：优先复用未过期票据（零 api 调用），过期才取新票。 */
+    /**
+     * 取签名地址：优先复用未过期票据（零 api 调用），过期才取新票。
+     * 真机教训：stream 403 后立即作废票据强制取新票，会几秒一次打
+     * auth-url，把 api 打到 403 乃至 DNS 解析失败。故强制刷新也受
+     * 取票最小间隔 10 秒约束：间隔内有有效缓存就同票重试，没有缓存
+     * 就等满间隔再取（预留时隙防多线程同时取票）。
+     */
     private static String phTicket(String liveId, boolean forceFresh) throws Exception {
-        if (!forceFresh) {
-            synchronized (PH_TICKET) {
-                Object[] cached = PH_TICKET.get(liveId);
-                if (cached != null && System.currentTimeMillis() < (Long) cached[1]) return (String) cached[0];
+        long waitMs;
+        synchronized (PH_TICKET) {
+            long now = System.currentTimeMillis();
+            Object[] cached = PH_TICKET.get(liveId);
+            boolean valid = cached != null && now < (Long) cached[1];
+            if (valid && (!forceFresh || now - phLastTicketFetchAt < PH_TICKET_MIN_INTERVAL_MS))
+                return (String) cached[0];
+            waitMs = Math.max(0L, phLastTicketFetchAt + PH_TICKET_MIN_INTERVAL_MS - now);
+            phLastTicketFetchAt = now + waitMs;
+        }
+        if (waitMs > 0) {
+            SpiderDebug.log("[YSP] phoenix ticket fetch wait=" + waitMs + "ms");
+            try { Thread.sleep(waitMs); } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new Exception("phoenix ticket wait interrupted");
             }
         }
         JSONObject ticket = phApi("hub/live/auth-url?live_qa=hd&live_id=" + liveId);
@@ -1140,11 +1175,56 @@ public class YspLive {
         }
     }
 
-    /** 打开上游突发流：复用缓存票据；流 403 时只换新票重试一次，不连打 api。 */
+    private static long phStreamCooldownRemaining(String liveId) {
+        synchronized (PH_STREAM_STATE) {
+            long[] st = PH_STREAM_STATE.get(liveId);
+            if (st == null) return 0L;
+            return Math.max(0L, st[1] - System.currentTimeMillis());
+        }
+    }
+
+    /** stream 403/网络失败进入冷却：15 秒起翻倍、上限 60 秒，期间暂停 burst 重连。 */
+    private static long phEnterStreamCooldown(String slug, String liveId, String reason) {
+        synchronized (PH_STREAM_STATE) {
+            long[] st = PH_STREAM_STATE.get(liveId);
+            if (st == null) { st = new long[]{0L, 0L, 15_000L}; PH_STREAM_STATE.put(liveId, st); }
+            st[0]++;
+            long cooldown = st[2];
+            st[1] = System.currentTimeMillis() + cooldown;
+            st[2] = Math.min(st[2] * 2, 60_000L);
+            SpiderDebug.log("[YSP] phoenix stream cooldown ref=" + slug + " reason=" + reason
+                    + " fails=" + st[0] + " cooldown=" + (cooldown / 1000) + "s");
+            return cooldown;
+        }
+    }
+
+    private static void phResetStreamState(String liveId) {
+        synchronized (PH_STREAM_STATE) { PH_STREAM_STATE.remove(liveId); }
+    }
+
+    private static boolean phTicketFetchAllowed() {
+        synchronized (PH_TICKET) {
+            return System.currentTimeMillis() - phLastTicketFetchAt >= PH_TICKET_MIN_INTERVAL_MS;
+        }
+    }
+
+    /**
+     * 打开上游突发流。stream 403 不立即作废票据：先同票退避重试
+     * （2 秒、4 秒），仍 403 且距上次取票满 10 秒才换新票试一次；
+     * 新票也 403 或取票间隔未满就进冷却（15 秒起翻倍、上限 60 秒）
+     * 暂停重连，避免几秒一次取票把 api 打到限流/DNS 失败。
+     * 流端 DNS/网络异常同样进冷却退避。
+     */
     private static YspHttp.StreamResult phOpenBurst(String slug, String liveId) throws Exception {
+        long cooling = phStreamCooldownRemaining(liveId);
+        if (cooling > 0) throw new PhoenixCooldown(cooling);
         Exception last = null;
-        for (int attempt = 1; attempt <= 2; attempt++) {
-            String url = phTicket(liveId, attempt > 1);
+        boolean freshTried = false;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            boolean wantFresh = attempt == 3;
+            if (wantFresh && !phTicketFetchAllowed()) break;
+            String url = phTicket(liveId, wantFresh);
+            if (wantFresh) freshTried = true;
             try {
                 URI uri = new URI(url);
                 String host = uri.getHost() == null ? "" : uri.getHost();
@@ -1160,22 +1240,44 @@ public class YspLive {
                 Map<String, String> headers = phHeaders();
                 headers.put("Accept", "*/*");
                 YspHttp.StreamResult stream = YspHttp.openStream(url, headers, 15_000L);
-                if (stream.code >= 200 && stream.code < 300) return stream;
+                if (stream.code >= 200 && stream.code < 300) {
+                    phResetStreamState(liveId);
+                    return stream;
+                }
                 try { stream.stream.close(); } catch (Exception ignored) { }
-                phInvalidateTicket(liveId, url);
                 last = new Exception("phoenix stream http " + stream.code);
-                SpiderDebug.log("[YSP] phoenix burst http " + stream.code + " ref=" + slug + " attempt=" + attempt);
+                SpiderDebug.log("[YSP] phoenix burst http " + stream.code + " ref=" + slug
+                        + " attempt=" + attempt + (wantFresh ? " fresh-ticket" : " same-ticket"));
+                if (stream.code != 403 && stream.code != 429) {
+                    // 其它状态码不换票、不作废缓存，交生产者退避重试
+                    throw last;
+                }
+                // 403/429：保留票据同票重试；新票也拒或间隔未满由下方进冷却
             } catch (PhoenixCooldown cd) {
                 throw cd;
             } catch (Exception ex) {
+                if (last == ex) throw ex;
                 last = ex;
                 SpiderDebug.log("[YSP] phoenix burst fail ref=" + slug + " attempt=" + attempt + " err=" + ex.getMessage());
+                String msg = ex.getMessage() == null ? "" : ex.getMessage();
+                if (msg.contains("Unable to resolve host") || msg.contains("UnknownHost")) {
+                    throw new PhoenixCooldown(phEnterStreamCooldown(slug, liveId, "dns"));
+                }
+                throw ex;
             }
-            if (attempt < 2) {
-                try { Thread.sleep(1_000L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            if (attempt < 3) {
+                long wait = attempt == 1 ? 2_000L : 4_000L;
+                try { Thread.sleep(wait); } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt(); break;
+                }
             }
         }
-        throw last != null ? last : new Exception("phoenix open failed");
+        // 同票两次 +（间隔允许时）新票一次仍 403：进冷却暂停重连，
+        // 不再连环取票。冷却后票据多半已过期，届时自然取新票。
+        long cooldown = phEnterStreamCooldown(slug, liveId, freshTried ? "403-fresh" : "403-same-ticket");
+        PhoenixCooldown cd = new PhoenixCooldown(cooldown);
+        if (last != null) cd.initCause(last);
+        throw cd;
     }
 
     /**
@@ -1413,7 +1515,7 @@ public class YspLive {
                         // 真失败才退避；api 限流冷却等冷却结束（上限 70 秒），不连打
                         long wait = ex instanceof PhoenixCooldown
                                 ? Math.min(((PhoenixCooldown) ex).waitMs + 500L, 70_000L) : backoffMs;
-                        backoffMs = Math.min(backoffMs * 2, 4_000L);
+                        backoffMs = Math.min(backoffMs * 2, 15_000L);
                         try { Thread.sleep(wait); } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt(); break;
                         }
@@ -1540,7 +1642,7 @@ public class YspLive {
             }
             int generation = phNextGeneration(e.slug);
             YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v3-dedup ticket-cache");
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v4-dedup-backoff ticket-cache");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
             return new Object[]{200, "video/x-flv",
