@@ -1118,8 +1118,10 @@ public class YspLive {
     }
 
     // 凤凰游客 FLV 上游只给约 1~2 秒的突发流就 EOF，且取流间歇 403。
-    // 代理内按 FLV 标签拼接重连：标签时间戳是纪元毫秒、跨连接单调，
-    // 重连时剥掉 FLV 头/脚本标签/音视频序列头，播放器看到一条连续流。
+    // 代理内按 FLV 标签拼接重连，重连时剥掉 FLV 头/脚本标签/音视频序列头。
+    // 注意每次重连给的是与上一突发流重叠的窗口（真机日志相同 burstBytes
+    // 反复出现），不去重会把同一段媒体反复喂给播放器造成画面叠加/循环，
+    // 故拼接时按标签时间戳水位去重，只转发未转发过的新标签。
     private static final Map<String, Integer> PH_GENERATION = new HashMap<>();
 
     private static int phNextGeneration(String slug) {
@@ -1184,6 +1186,11 @@ public class YspLive {
      * 新版：生产者线程连续取突发流（EOF 立即重连、零间隔）入队，
      * 播放器从队列消费；起播先攒约 4 秒媒体缓冲再供流抗抖动。
      * 取票仍走缓存票据（约 2 次/分钟），重连不打 api，不加重限流。
+     * 重叠窗口去重：音/视频分别记已转发时间戳水位，只转发水位之后
+     * 的标签；同水位标签用内容哈希区分重复与同刻不同帧。时间戳为
+     * 32 位毫秒（纪元/编码器时钟截断），比较用串行差处理回绕；
+     * 编码器时钟重置（长时间无新标签且上游时间持续推进但远落后
+     * 水位）时把后续标签时间戳重基到水位之后，避免永久丢弃/倒退。
      */
     private static class PhoenixRelay extends InputStream {
         private static final int QUEUE_CAP_BYTES = 6 * 1024 * 1024;
@@ -1209,6 +1216,16 @@ public class YspLive {
         private long firstQueuedTs = -1;
         private long lastQueuedTs = -1;
         private long lastServedTs = -1;
+        // 去重水位：下标 0=音频(8) 1=视频(9)，值为已转发最大标签时间戳
+        private final long[] watermark = {-1L, -1L};
+        @SuppressWarnings("unchecked")
+        private final java.util.Set<Integer>[] watermarkHashes =
+                new java.util.Set[]{new java.util.HashSet<Integer>(), new java.util.HashSet<Integer>()};
+        private long tsOffset; // 时钟重置后给后续标签加的时间戳偏移
+        private long droppedTags;
+        private long forwardedTags;
+        private long lastForwardAt = System.currentTimeMillis();
+        private long stallBaseTs = -1;
         private long lastLogAt = System.currentTimeMillis();
         private long lastLogServed;
 
@@ -1223,12 +1240,82 @@ public class YspLive {
             producer.start();
         }
 
+        private static boolean isSeqHeader(byte[] tag, int type, int size) {
+            if (size < 2 || tag.length < 13) return false;
+            int b0 = tag[11] & 0xFF, b1 = tag[12] & 0xFF;
+            // AAC 序列头 AF 00；AVC 序列头低 4 位 codec=7 且 AVCPacketType=0
+            return (type == 8 && b0 == 0xAF && b1 == 0)
+                    || (type == 9 && (b0 & 0x0F) == 7 && b1 == 0);
+        }
+
         private static long tagTs(byte[] tag) {
             if (tag.length < 11) return -1;
             int type = tag[0] & 0xFF;
             if (type != 8 && type != 9) return -1;
+            // 序列头时间戳为 0，不代表媒体时间，不能进水位/缓冲跨度
+            if (isSeqHeader(tag, type, tag.length - 15)) return -1;
             return ((tag[4] & 0xFF) << 16) | ((tag[5] & 0xFF) << 8) | (tag[6] & 0xFF)
                     | ((long) (tag[7] & 0xFF) << 24);
+        }
+
+        private static void writeTagTs(byte[] tag, long ts) {
+            tag[4] = (byte) (ts >> 16);
+            tag[5] = (byte) (ts >> 8);
+            tag[6] = (byte) ts;
+            tag[7] = (byte) (ts >> 24);
+        }
+
+        /**
+         * 重叠窗口去重：只放行水位之后的新标签。
+         * 返回 false 的标签直接丢弃，不入队。
+         */
+        private boolean acceptTag(byte[] tag, int type, int size) {
+            if (type != 8 && type != 9) return true; // 脚本标签只在首突发流出现
+            if (isSeqHeader(tag, type, size)) return reconnects == 0;
+            int idx = type == 8 ? 0 : 1;
+            long raw = tagTs(tag);
+            long eff = (raw + tsOffset) & 0xFFFFFFFFL;
+            long now = System.currentTimeMillis();
+            if (watermark[idx] >= 0) {
+                // 32 位串行差：回绕后小时间戳视为水位之后，正常重叠为负
+                int delta = (int) (eff - watermark[idx]);
+                if (delta < 0) {
+                    if (stallBaseTs < 0) stallBaseTs = eff;
+                    boolean clockReset = delta < -60_000
+                            && now - lastForwardAt > 20_000L
+                            && (int) (eff - stallBaseTs) > 10_000;
+                    if (!clockReset) { droppedTags++; return false; }
+                    // 上游时钟重置：把后续时间戳重基到水位之后连续播放，
+                    // 否则新时钟永远追不上旧水位、标签会被永久丢弃
+                    tsOffset += watermark[idx] + 40L - eff;
+                    eff = (raw + tsOffset) & 0xFFFFFFFFL;
+                    watermarkHashes[0].clear();
+                    watermarkHashes[1].clear();
+                    SpiderDebug.log("[YSP] phoenix ts reset ref=" + slug
+                            + " type=" + type + " delta=" + delta
+                            + " watermark=" + watermark[idx] + " rebased=" + eff);
+                } else if (delta == 0) {
+                    // 同刻可能有不同帧（音视频同刻已分开记水位），
+                    // 用内容哈希只丢完全相同的重复标签
+                    int hash = java.util.Arrays.hashCode(tag);
+                    if (watermarkHashes[idx].contains(hash)) { droppedTags++; return false; }
+                    watermarkHashes[idx].add(hash);
+                    if (tsOffset != 0) writeTagTs(tag, eff);
+                    forwardedTags++;
+                    lastForwardAt = now;
+                    stallBaseTs = -1;
+                    return true;
+                }
+            }
+            int hash = java.util.Arrays.hashCode(tag);
+            watermark[idx] = eff;
+            watermarkHashes[idx].clear();
+            watermarkHashes[idx].add(hash);
+            if (tsOffset != 0) writeTagTs(tag, eff);
+            forwardedTags++;
+            lastForwardAt = now;
+            stallBaseTs = -1;
+            return true;
         }
 
         private boolean enqueue(byte[] chunk) {
@@ -1244,7 +1331,7 @@ public class YspLive {
                 long ts = tagTs(chunk);
                 if (ts >= 0) {
                     if (firstQueuedTs < 0) firstQueuedTs = ts;
-                    if (ts > lastQueuedTs) lastQueuedTs = ts;
+                    if (lastQueuedTs < 0 || (int) (ts - lastQueuedTs) > 0) lastQueuedTs = ts;
                 }
                 queue.notifyAll();
                 return true;
@@ -1270,6 +1357,9 @@ public class YspLive {
                     if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
                     long burstStart = System.currentTimeMillis();
                     long burstBytes = 0;
+                    long burstForwardBytes = 0;
+                    long burstDropped0 = droppedTags;
+                    long burstForwarded0 = forwardedTags;
                     try {
                         if (in == null) {
                             YspHttp.StreamResult next = phOpenBurst(slug, liveId);
@@ -1295,20 +1385,24 @@ public class YspLive {
                             byte[] tag = new byte[11 + size + 4];
                             System.arraycopy(tagHead, 0, tag, 0, 11);
                             if (!readFully(in, tag, 11, size + 4)) break; // 末尾残缺标签丢弃
-                            // 重连突发流的脚本标签与音视频序列头不重复发，避免播放器重置
-                            if (reconnects > 0 && size >= 2) {
-                                int b0 = tag[11] & 0xFF, b1 = tag[12] & 0xFF;
-                                if (type == 18 || (type == 8 && b0 == 0xAF && b1 == 0x00)
-                                        || (type == 9 && b0 == 0x17 && b1 == 0x00)) continue;
-                            }
-                            if (!enqueue(tag)) break;
                             burstBytes += tag.length;
+                            // 重连突发流的脚本标签与音视频序列头不重复发，避免播放器重置
+                            if (reconnects > 0 && (type == 18 || isSeqHeader(tag, type, size)))
+                                continue;
+                            // 重叠窗口去重：已转发过的媒体不再入队
+                            if (!acceptTag(tag, type, size)) continue;
+                            if (!enqueue(tag)) break;
+                            burstForwardBytes += tag.length;
                         }
                         // 正常 EOF：立即重连下一突发流，不 sleep（旧版 2 秒空窗是卡顿主因）
                         SpiderDebug.log("[YSP] phoenix burst end ref=" + slug + " reason=eof"
                                 + " burstBytes=" + burstBytes
+                                + " fwdBytes=" + burstForwardBytes
+                                + " fwdTags=" + (forwardedTags - burstForwarded0)
+                                + " droppedTags=" + (droppedTags - burstDropped0)
                                 + " burstMs=" + (System.currentTimeMillis() - burstStart)
                                 + " queuedKB=" + (queuedBytes / 1024)
+                                + " wmA=" + watermark[0] + " wmV=" + watermark[1]
                                 + " reconnects=" + reconnects);
                         backoffMs = 500L;
                     } catch (Exception ex) {
@@ -1341,16 +1435,16 @@ public class YspLive {
             long deadline = System.currentTimeMillis() + PREBUFFER_MAX_WAIT_MS;
             synchronized (queue) {
                 while (!closed && !producerDone && System.currentTimeMillis() < deadline) {
-                    long span = (firstQueuedTs >= 0 && lastQueuedTs > firstQueuedTs)
-                            ? lastQueuedTs - firstQueuedTs : 0;
+                    long span = (firstQueuedTs >= 0 && lastQueuedTs >= 0)
+                            ? Math.max(0, (int) (lastQueuedTs - firstQueuedTs)) : 0;
                     if (span >= PREBUFFER_MEDIA_MS) break;
                     try { queue.wait(200L); } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt(); break;
                     }
                 }
             }
-            long span = (firstQueuedTs >= 0 && lastQueuedTs > firstQueuedTs)
-                    ? lastQueuedTs - firstQueuedTs : 0;
+            long span = (firstQueuedTs >= 0 && lastQueuedTs >= 0)
+                    ? Math.max(0, (int) (lastQueuedTs - firstQueuedTs)) : 0;
             SpiderDebug.log("[YSP] phoenix prebuffer ref=" + slug + " mediaMs=" + span
                     + " queuedKB=" + (queuedBytes / 1024)
                     + " waitMs=" + (System.currentTimeMillis() - startAt));
@@ -1379,15 +1473,18 @@ public class YspLive {
                 queuedBytes -= buf.length;
                 pos = 0;
                 long ts = tagTs(buf);
-                if (ts > lastServedTs) lastServedTs = ts;
+                if (ts >= 0 && (lastServedTs < 0 || (int) (ts - lastServedTs) > 0))
+                    lastServedTs = ts;
                 queue.notifyAll();
                 long now = System.currentTimeMillis();
                 if (now - lastLogAt >= 10_000L) {
                     long rateKbps = (served - lastLogServed) * 8 / Math.max(1, now - lastLogAt);
                     long aheadMs = (lastQueuedTs >= 0 && lastServedTs >= 0)
-                            ? lastQueuedTs - lastServedTs : 0;
+                            ? Math.max(0, (int) (lastQueuedTs - lastServedTs)) : 0;
                     SpiderDebug.log("[YSP] phoenix supply ref=" + slug + " rateKbps=" + rateKbps
                             + " queuedKB=" + (queuedBytes / 1024) + " aheadMs=" + aheadMs
+                            + " droppedTags=" + droppedTags
+                            + " wmA=" + watermark[0] + " wmV=" + watermark[1]
                             + " reconnects=" + reconnects);
                     lastLogAt = now;
                     lastLogServed = served;
@@ -1443,7 +1540,7 @@ public class YspLive {
             }
             int generation = phNextGeneration(e.slug);
             YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v2 ticket-cache");
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v3-dedup ticket-cache");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
             return new Object[]{200, "video/x-flv",
