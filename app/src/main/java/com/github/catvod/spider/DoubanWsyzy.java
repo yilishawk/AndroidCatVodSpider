@@ -444,7 +444,7 @@ public class DoubanWsyzy extends Spider {
         if (cached != null) return cached;
         boolean supported = false;
         try {
-            Class<?> cls = getClass().getSuperclass();
+            java.lang.Class<?> cls = getClass().getSuperclass();
             while (cls != null && !supported) {
                 try {
                     Method m = cls.getDeclaredMethod("b6ProgressiveSupported");
