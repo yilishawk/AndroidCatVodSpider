@@ -58,7 +58,12 @@ public class SaileiLiveProxy {
             String real = resolve(cid.trim());
             if (real == null) return err(502, "Cannot resolve stream for " + cid);
             SpiderDebug.log("[sailei] " + cid + " -> " + real);
-            return ProxyVideo.proxy(real, new HashMap<String, String>());
+            try {
+                return ProxyVideo.proxy(real, new HashMap<String, String>());
+            } catch (Exception e) {
+                SpiderDebug.log("[sailei] ProxyVideo failed: " + e.getMessage());
+                return err(502, "proxy stream failed: " + e.getMessage());
+            }
         }
         return err(400, "Unknown sailei action");
     }
