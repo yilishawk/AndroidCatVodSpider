@@ -14,6 +14,8 @@ import com.github.catvod.utils.Util;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
@@ -28,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 豆瓣展示 + Wsyzy 播放合并站点：
@@ -44,6 +47,82 @@ public class DoubanWsyzy extends Spider {
     // 详情结果短缓存（3 分钟）：重复点击秒开，集数更新延迟最多 3 分钟
     private static final ConcurrentHashMap<String, String[]> DETAIL_CACHE = new ConcurrentHashMap<>();
 
+    // ---- 详情二次刷新补线路（b6 壳子协议，只在本类实现，不动 Wsyzy.java）----
+    // 壳子支持时：详情只带主线路先返回，vod 对象带 "b6_progressive":"<token>"，
+    // 副源后台并行收集，壳子轮询 progressiveLines(token) 取增量组：
+    // {"done":bool,"vod_play_from":"组A$$$组B","vod_play_url":"...$$$..."}（只含新增组）。
+    // 壳子不支持时退回现状：走 wsyzy.detailContent 等齐副源（4.5s 截止）一次性返回。
+    // 主源接口与 Wsyzy 相同（jjzyapi）；副源列表与 Wsyzy 内置 SOURCES 保持一致自带一份，
+    // 配置 ext 的 sources 在 init 里同步解析（与 Wsyzy.init 同格式），两边副源一致。
+    private static final String WSZY_MAIN_API = "http://caiji.jjzyapi.com/api.php/provide/vod";
+    private static final int PROGRESSIVE_PAGE_TIMEOUT_MS = 4500;
+    private static final int PROGRESSIVE_MAX_PAGES = 4;
+    // 后台收集安全截止：超过则 progressiveLines 报 done=true，慢源放弃（正常远早于此完成）
+    private static final long PROGRESSIVE_DEADLINE_MS = 30000;
+    // session 保留时长：done 后仍保留，迟到的轮询还能取走增量；过期清理防泄漏
+    private static final long PROGRESSIVE_KEEP_MS = 120000;
+    // 静态注册表：壳子可能用新实例调 progressiveLines，不能绑实例字段
+    private static final ConcurrentHashMap<String, ProgressiveSession> PROGRESSIVE_SESSIONS = new ConcurrentHashMap<>();
+    private static final AtomicLong PROGRESSIVE_SEQ = new AtomicLong();
+    private static volatile Boolean progressiveSupportedCache = null;
+
+    private enum SearchMode { PROVIDE_VOD, SUGGEST, APIJSON_DETAIL }
+
+    private static final ExtraSource[] PROGRESSIVE_SOURCES = {
+            new ExtraSource("备芒果", "https://caiji.mgzyapi.com/api.php/provide/vod", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备巨浪", "https://api.juliang.live/api/provide/vod", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备电影天堂", "https://api.dyttcj.com/api.php/provide/vod/from/dyttm3u8", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备1080资源", "https://api.yyzy-tv.vip/inc/apijson.php", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备暴风", "https://bfzyapi.com/api.php/provide/vod", SearchMode.PROVIDE_VOD),
+            new ExtraSource("备红牛", "https://www.hongniuzy2.com/api.php/provide/vod/from/hnm3u8", SearchMode.PROVIDE_VOD),
+    };
+    // 必须在 PROGRESSIVE_SOURCES 之后声明，否则静态初始化先拿到 null
+    private static volatile ExtraSource[] progressiveSources = PROGRESSIVE_SOURCES;
+
+    private static class ExtraSource {
+        final String label;
+        final String baseUrl;
+        final SearchMode mode;
+        final String detailPath;
+
+        ExtraSource(String label, String baseUrl, SearchMode mode) {
+            this(label, baseUrl, mode, "");
+        }
+
+        ExtraSource(String label, String baseUrl, SearchMode mode, String detailPath) {
+            this.label = label;
+            this.baseUrl = baseUrl;
+            this.mode = mode;
+            this.detailPath = detailPath == null ? "" : detailPath;
+        }
+    }
+
+    private static class ExtraResult {
+        final String label;
+        final List<String[]> lines;
+        ExtraResult(String label, List<String[]> lines) { this.label = label; this.lines = lines; }
+    }
+
+    // 一次渐进详情的后台收集状态；pending/remaining 读写都持 session 锁，
+    // 保证「取走增量」与「报 done」之间不丢已完成组（先入队再减 remaining，且同锁）。
+    private static class ProgressiveSession {
+        final String token;
+        final String title;
+        final long createdAt;
+        final int total;
+        int remaining;
+        final List<String[]> pending = new ArrayList<>();
+        ExecutorService pool;
+
+        ProgressiveSession(String token, String title, int total) {
+            this.token = token;
+            this.title = title;
+            this.createdAt = System.currentTimeMillis();
+            this.total = total;
+            this.remaining = total;
+        }
+    }
+
     private Map<String, String> getHeader() {
         Map<String, String> header = new HashMap<>();
         header.put("Host", "frodo.douban.com");
@@ -57,6 +136,34 @@ public class DoubanWsyzy extends Spider {
     public void init(Context context, String extend) throws Exception {
         // ext 透传给 Wsyzy：可在配置里加采集副源，格式见 Wsyzy.init 注释
         wsyzy.init(context, extend);
+        // 渐进副源同步解析同一份 ext sources，保证与 Wsyzy 副源一致
+        progressiveSources = PROGRESSIVE_SOURCES;
+        if (extend == null || !extend.trim().startsWith("{")) return;
+        try {
+            JSONObject ext = new JSONObject(extend);
+            JSONArray arr = ext.optJSONArray("sources");
+            if (arr == null || arr.length() == 0) return;
+            List<ExtraSource> list = new ArrayList<>();
+            if (!ext.optBoolean("replaceSources", false)) list.addAll(Arrays.asList(PROGRESSIVE_SOURCES));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String label = o.optString("label", o.optString("name", "备源" + (i + 1)));
+                String url = o.optString("url", o.optString("baseUrl"));
+                if (url.isEmpty()) continue;
+                SearchMode mode = SearchMode.PROVIDE_VOD;
+                try { mode = SearchMode.valueOf(o.optString("mode", "PROVIDE_VOD").toUpperCase()); }
+                catch (Exception e) {
+                    SpiderDebug.log("[Wsyzy] progressive ext mode invalid label=" + label + " err=" + e.getMessage());
+                }
+                list.add(new ExtraSource(label, url, mode, o.optString("detailPath")));
+            }
+            progressiveSources = list.toArray(new ExtraSource[0]);
+            SpiderDebug.log("[Wsyzy] progressive sources=" + progressiveSources.length + " (ext appended)");
+        } catch (Throwable e) {
+            SpiderDebug.log("[Wsyzy] progressive ext parse failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            progressiveSources = PROGRESSIVE_SOURCES;
+        }
     }
 
     @Override
@@ -175,8 +282,11 @@ public class DoubanWsyzy extends Spider {
     public String detailContent(List<String> ids) throws Exception {
         long t0 = System.currentTimeMillis();
         String id = ids == null || ids.isEmpty() ? "" : ids.get(0);
-        // 纯数字 id（Wsyzy 降级搜索结果）直接走 Wsyzy 详情
-        if (id.matches("\\d+")) return wsyzy.detailContent(ids);
+        // 纯数字 id（Wsyzy 降级搜索结果）：支持渐进则主线路先回+后台补副源，否则走 Wsyzy 详情等齐
+        if (id.matches("\\d+")) {
+            String progressive = tryProgressiveDetail(id);
+            return progressive != null ? progressive : wsyzy.detailContent(ids);
+        }
 
         String type = "movie", dbId = "", title = "", year = "";
         try {
@@ -243,11 +353,19 @@ public class DoubanWsyzy extends Spider {
                 + " cost=" + (System.currentTimeMillis() - t0) + "ms");
 
         String[] cached = DETAIL_CACHE.get(matchId);
+        if (cached != null && cached[1].contains("b6_progressive")) {
+            // 渐进详情不能走缓存：token 对应的后台 session 已消费/过期，副源永远补不回来
+            DETAIL_CACHE.remove(matchId);
+            cached = null;
+            SpiderDebug.log("[Wsyzy] progressive detail cache bypass id=" + matchId);
+        }
         if (cached != null && System.currentTimeMillis() - Long.parseLong(cached[0]) < 180000) {
             SpiderDebug.log("[豆瓣] detail cache hit id=" + matchId + " cost=" + (System.currentTimeMillis() - t0) + "ms");
             return cached[1];
         }
-        String detail = wsyzy.detailContent(Arrays.asList(matchId));
+        // 支持渐进：主线路先回、副源后台补；不支持/渐进失败：wsyzy.detailContent 等齐全部线路
+        String detail = tryProgressiveDetail(matchId);
+        if (detail == null) detail = wsyzy.detailContent(Arrays.asList(matchId));
         String result = detail;
         if (meta != null) {
             try {
@@ -255,23 +373,365 @@ public class DoubanWsyzy extends Spider {
                 JSONArray list = root.optJSONArray("list");
                 if (list != null && list.length() > 0) {
                     JSONObject vod = list.getJSONObject(0);
+                    // 元数据覆盖不能丢渐进 token，否则壳子不会轮询补副源
+                    String progressiveToken = vod.optString("b6_progressive");
                     applyMetaJson(vod, meta, title, year);
+                    if (!progressiveToken.isEmpty()) vod.put("b6_progressive", progressiveToken);
                     result = root.toString();
                 }
             } catch (Throwable e) {
                 SpiderDebug.log("[豆瓣] detail meta overlay failed: " + e.getMessage());
             }
         }
-        if (result != null && result.contains("vod_play_url")) {
+        if (result != null && result.contains("vod_play_url") && !result.contains("b6_progressive")) {
             DETAIL_CACHE.put(matchId, new String[]{String.valueOf(System.currentTimeMillis()), result});
         }
         SpiderDebug.log("[豆瓣] detail done id=" + matchId + " cost=" + (System.currentTimeMillis() - t0) + "ms");
         return result;
     }
 
+    /**
+     * 壳子轮询取增量线路组（反射调用，非 Spider 基类方法）。
+     * 返回 {"done":bool,"vod_play_from":"组A$$$组B","vod_play_url":"...$$$..."}，
+     * 只含自上次轮询以来新完成的组；全部副源完成（或过安全截止）时 done=true。
+     * token 不认识（过期/已清理）也报 done=true 空组，壳子据此停止轮询，不崩。
+     */
+    public String progressiveLines(String token) {
+        try {
+            cleanupProgressiveSessions();
+            ProgressiveSession session = token == null ? null : PROGRESSIVE_SESSIONS.get(token);
+            if (session == null) {
+                SpiderDebug.log("[Wsyzy] progressive poll unknown token=" + token + " done=true");
+                return progressiveJson(true, new ArrayList<String[]>());
+            }
+            List<String[]> drained;
+            boolean done;
+            int remaining;
+            synchronized (session) {
+                drained = new ArrayList<>(session.pending);
+                session.pending.clear();
+                remaining = session.remaining;
+                done = remaining <= 0
+                        || System.currentTimeMillis() - session.createdAt > PROGRESSIVE_DEADLINE_MS;
+            }
+            if (done && remaining > 0) {
+                SpiderDebug.log("[Wsyzy] progressive deadline token=" + token + " title=" + session.title
+                        + " remaining=" + remaining + "/" + session.total + " done=true");
+                ExecutorService pool = session.pool;
+                if (pool != null) pool.shutdownNow();
+            }
+            SpiderDebug.log("[Wsyzy] progressive poll token=" + token + " title=" + session.title
+                    + " groups=" + drained.size() + " remaining=" + remaining + "/" + session.total
+                    + " done=" + done);
+            return progressiveJson(done, drained);
+        } catch (Throwable e) {
+            SpiderDebug.log("[Wsyzy] progressive poll failed token=" + token + " err="
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return "{\"done\":true,\"vod_play_from\":\"\",\"vod_play_url\":\"\"}";
+        }
+    }
+
     @Override
     public String playerContent(String flag, String id, List<String> vipFlags) throws Exception {
         return wsyzy.playerContent(flag, id, vipFlags);
+    }
+
+    // 反射探测壳子支持：运行时 Spider 基类（壳子的类）有 b6ProgressiveSupported 且返回 true。
+    // jar 编译期基类没有此方法，故不能直接调用；别的壳子没有此方法 -> false，退回等齐模式。
+    // 只查父类链不查自身，避免本类同名方法误报。结果缓存（壳子进程内不变）。
+    private boolean progressiveSupported() {
+        Boolean cached = progressiveSupportedCache;
+        if (cached != null) return cached;
+        boolean supported = false;
+        try {
+            Class<?> cls = getClass().getSuperclass();
+            while (cls != null && !supported) {
+                try {
+                    Method m = cls.getDeclaredMethod("b6ProgressiveSupported");
+                    m.setAccessible(true);
+                    Object ret = Modifier.isStatic(m.getModifiers()) ? m.invoke(null) : m.invoke(this);
+                    supported = Boolean.TRUE.equals(ret);
+                    SpiderDebug.log("[Wsyzy] progressive probe " + cls.getName()
+                            + ".b6ProgressiveSupported()=" + ret);
+                } catch (NoSuchMethodException e) {
+                    cls = cls.getSuperclass();
+                }
+            }
+        } catch (Throwable e) {
+            SpiderDebug.log("[Wsyzy] progressive probe failed err="
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            supported = false;
+        }
+        SpiderDebug.log("[Wsyzy] progressive supported=" + supported);
+        progressiveSupportedCache = supported;
+        return supported;
+    }
+
+    // 渐进详情：自取主源详情只带主线路返回，副源后台收集。任何失败返回 null，调用方退回 wsyzy 等齐。
+    private String tryProgressiveDetail(String matchId) {
+        if (!progressiveSupported()) return null;
+        try {
+            ExtraSource[] srcs = progressiveSources;
+            if (srcs.length == 0) {
+                SpiderDebug.log("[Wsyzy] progressive no extra sources id=" + matchId);
+                return null;
+            }
+            JSONObject root = new JSONObject(OkHttp.string(WSZY_MAIN_API + "?ac=detail&ids=" + matchId));
+            JSONArray list = root.optJSONArray("list");
+            if (list == null || list.length() == 0) {
+                SpiderDebug.log("[Wsyzy] progressive main empty id=" + matchId);
+                return null;
+            }
+            JSONObject item = list.getJSONObject(0);
+            String title = item.optString("vod_name");
+            List<String> fromList = new ArrayList<>();
+            List<String> urlList = new ArrayList<>();
+            splitPlayLines(item.optString("vod_play_from"), item.optString("vod_play_url"), fromList, urlList, null);
+            String token = startProgressive(srcs, title, item.optString("vod_year"), item.optString("type_name"));
+            JSONObject vod = new JSONObject();
+            vod.put("vod_id", item.optString("vod_id"));
+            vod.put("vod_name", title);
+            vod.put("vod_pic", item.optString("vod_pic"));
+            vod.put("type_name", item.optString("type_name"));
+            vod.put("vod_year", item.optString("vod_year"));
+            vod.put("vod_area", item.optString("vod_area"));
+            vod.put("vod_director", item.optString("vod_director"));
+            vod.put("vod_actor", item.optString("vod_actor"));
+            vod.put("vod_remarks", item.optString("vod_remarks"));
+            vod.put("vod_content", item.optString("vod_content"));
+            vod.put("vod_play_from", joinGroups(fromList));
+            vod.put("vod_play_url", joinGroups(urlList));
+            vod.put("b6_progressive", token);
+            JSONObject result = new JSONObject();
+            result.put("list", new JSONArray().put(vod));
+            result.put("parse", 0);
+            SpiderDebug.log("[Wsyzy] progressive detail title=" + title + " mainLines=" + fromList.size()
+                    + " extraSrcs=" + srcs.length + " token=" + token + " via DoubanWsyzy");
+            return result.toString();
+        } catch (Throwable e) {
+            SpiderDebug.log("[Wsyzy] progressive detail failed id=" + matchId + " err="
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    // 后台并行收集副源：完成一组即入队，progressiveLines 可立即取走；不阻塞详情返回。
+    private String startProgressive(final ExtraSource[] srcs, final String title,
+                                    final String year, final String typeName) {
+        cleanupProgressiveSessions();
+        final String token = "b6p-" + System.currentTimeMillis() + "-" + PROGRESSIVE_SEQ.incrementAndGet();
+        final ProgressiveSession session = new ProgressiveSession(token, title, srcs.length);
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, srcs.length));
+        session.pool = pool;
+        PROGRESSIVE_SESSIONS.put(token, session);
+        for (final ExtraSource src : srcs) {
+            pool.submit(new Runnable() {
+                @Override
+                public void run() {
+                    List<String[]> lines = new ArrayList<>();
+                    try {
+                        ExtraResult r = searchExtra(src, title, year, typeName);
+                        if (r != null && r.lines != null) lines = r.lines;
+                    } catch (Throwable e) {
+                        SpiderDebug.log("[Wsyzy] progressive src failed src=" + src.label
+                                + " title=" + title + " err=" + e.getClass().getSimpleName()
+                                + ": " + e.getMessage());
+                    }
+                    int remaining;
+                    synchronized (session) {
+                        session.pending.addAll(lines);
+                        session.remaining--;
+                        remaining = session.remaining;
+                    }
+                    SpiderDebug.log("[Wsyzy] progressive src done src=" + src.label + " title=" + title
+                            + " groups=" + lines.size() + " remaining=" + remaining + "/" + session.total
+                            + " token=" + token);
+                    if (remaining <= 0) {
+                        ExecutorService p = session.pool;
+                        if (p != null) p.shutdown();
+                        SpiderDebug.log("[Wsyzy] progressive all done title=" + title + " token=" + token
+                                + " cost=" + (System.currentTimeMillis() - session.createdAt) + "ms");
+                    }
+                }
+            });
+        }
+        return token;
+    }
+
+    private String progressiveJson(boolean done, List<String[]> groups) throws Exception {
+        List<String> fromList = new ArrayList<>();
+        List<String> urlList = new ArrayList<>();
+        for (String[] pair : groups) {
+            fromList.add(pair[0]);
+            urlList.add(pair[1]);
+        }
+        JSONObject obj = new JSONObject();
+        obj.put("done", done);
+        obj.put("vod_play_from", joinGroups(fromList));
+        obj.put("vod_play_url", joinGroups(urlList));
+        return obj.toString();
+    }
+
+    private static String joinGroups(List<String> groups) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < groups.size(); i++) {
+            if (i > 0) sb.append("$$$");
+            sb.append(groups.get(i));
+        }
+        return sb.toString();
+    }
+
+    private void cleanupProgressiveSessions() {
+        long now = System.currentTimeMillis();
+        for (ProgressiveSession session : PROGRESSIVE_SESSIONS.values()) {
+            if (now - session.createdAt > PROGRESSIVE_KEEP_MS) {
+                // ConcurrentHashMap.remove(key,value) 是 API 24，Android 6 用旧写法
+                if (PROGRESSIVE_SESSIONS.remove(session.token) == session) {
+                    ExecutorService pool = session.pool;
+                    if (pool != null) pool.shutdownNow();
+                    SpiderDebug.log("[Wsyzy] progressive session expired token=" + session.token
+                            + " title=" + session.title);
+                }
+            }
+        }
+    }
+
+    // 副源匹配（与 Wsyzy.searchExtra 同逻辑自带一份）：同名候选按类型一致+年份一致打分选最优，
+    // PROVIDE_VOD 用 ac=detail&wd= 一次拿搜索+线路，精确条目不在第1页时并行补查后续页。
+    private static ExtraResult searchExtra(ExtraSource src, String title, String year, String typeName) {
+        List<String[]> out = new ArrayList<>();
+        long start = System.currentTimeMillis();
+        String reason = "no-exact";
+        try {
+            String wd = URLEncoder.encode(title, "UTF-8");
+            String target = normalize(title);
+            String wantType = classifyType(typeName);
+            if (src.mode == SearchMode.SUGGEST) {
+                String suggestUrl = src.baseUrl + "/index.php/ajax/suggest.html?mid=1&wd=" + wd;
+                JSONObject obj = new JSONObject(OkHttp.string(suggestUrl));
+                JSONArray list = obj.optJSONArray("list");
+                if (list != null) {
+                    for (int j = 0; j < list.length(); j++) {
+                        JSONObject it = list.getJSONObject(j);
+                        if (!target.equals(normalize(it.optString("name")))) continue;
+                        String detailBase = src.baseUrl + "/api.php/provide/vod" + src.detailPath;
+                        JSONObject dObj = new JSONObject(OkHttp.string(detailBase + "?ac=detail&ids=" + it.optString("id")));
+                        JSONArray dList = dObj.optJSONArray("list");
+                        if (dList == null || dList.length() == 0) { reason = "detail-empty"; continue; }
+                        JSONObject extraVod = dList.getJSONObject(0);
+                        if (!typeOk(extraVod, wantType)) { reason = "type-reject:" + extraVod.optString("type_name"); continue; }
+                        addLines(out, extraVod, src.label);
+                        reason = out.isEmpty() ? "lines-filtered" : "hit";
+                        break;
+                    }
+                }
+            } else {
+                JSONObject best = searchExtraPages(src, wd, target, year, wantType, 1, 2);
+                if (best == null) {
+                    best = searchExtraPages(src, wd, target, year, wantType, 3, PROGRESSIVE_MAX_PAGES);
+                }
+                if (best != null) {
+                    if (best.optString("vod_play_url").isEmpty()) {
+                        JSONObject dObj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&ids=" + best.optString("vod_id")));
+                        JSONArray dList = dObj.optJSONArray("list");
+                        if (dList != null && dList.length() > 0) best = dList.getJSONObject(0);
+                    }
+                    addLines(out, best, src.label);
+                    reason = out.isEmpty() ? "lines-filtered" : "hit";
+                }
+            }
+        } catch (Throwable e) {
+            reason = "error:" + e.getClass().getSimpleName() + ":" + e.getMessage();
+        }
+        SpiderDebug.log("[Wsyzy] progressive extra src=" + src.label + " title=" + title + " lines=" + out.size()
+                + " reason=" + reason + " cost=" + (System.currentTimeMillis() - start) + "ms");
+        return new ExtraResult(src.label, out);
+    }
+
+    private static JSONObject searchExtraPages(ExtraSource src, String wd, String target,
+                                               String year, String wantType, int fromPage, int toPage) {
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, toPage - fromPage + 1));
+        try {
+            List<Future<JSONObject>> futures = new ArrayList<>();
+            for (int pg = fromPage; pg <= toPage; pg++) {
+                final int page = pg;
+                futures.add(pool.submit((Callable<JSONObject>) () -> {
+                    JSONObject obj = new JSONObject(OkHttp.string(src.baseUrl + "?ac=detail&wd=" + wd + "&pg=" + page));
+                    return pickBest(obj.optJSONArray("list"), target, year, wantType);
+                }));
+            }
+            JSONObject best = null;
+            int bestScore = -1;
+            for (Future<JSONObject> f : futures) {
+                try {
+                    JSONObject cand = f.get(PROGRESSIVE_PAGE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    if (cand == null) continue;
+                    int score = year.isEmpty() || cand.optString("vod_year").isEmpty() ? 0
+                            : (year.equals(cand.optString("vod_year")) ? 10 : -10);
+                    if (score > bestScore) { bestScore = score; best = cand; }
+                } catch (Throwable e) {
+                    SpiderDebug.log("[Wsyzy] progressive extra page fail src=" + src.label
+                            + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+            }
+            return best;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static boolean typeOk(JSONObject vod, String wantType) {
+        if (wantType == null || wantType.isEmpty()) return true;
+        String cand = classifyType(vod.optString("type_name"));
+        return cand.isEmpty() || cand.equals(wantType);
+    }
+
+    private static JSONObject pickBest(JSONArray list, String target, String year, String wantType) {
+        if (list == null) return null;
+        JSONObject best = null;
+        int bestScore = -1;
+        for (int j = 0; j < list.length(); j++) {
+            JSONObject it = list.optJSONObject(j);
+            if (it == null || !target.equals(normalize(it.optString("vod_name")))) continue;
+            if (!typeOk(it, wantType)) continue;
+            int score = 0;
+            String candYear = it.optString("vod_year");
+            if (!year.isEmpty() && !candYear.isEmpty()) score += year.equals(candYear) ? 10 : -10;
+            if (score > bestScore) { bestScore = score; best = it; }
+        }
+        return best;
+    }
+
+    private static void addLines(List<String[]> out, JSONObject vod, String label) {
+        List<String> fromOut = new ArrayList<>();
+        List<String> urlOut = new ArrayList<>();
+        splitPlayLines(vod.optString("vod_play_from"), vod.optString("vod_play_url"), fromOut, urlOut, label);
+        for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
+    }
+
+    // 与 Wsyzy.splitPlay 同口径：只保留直链（m3u8/mp4）组，副源组名加 [label] 前缀
+    private static void splitPlayLines(String playFrom, String playUrl,
+                                       List<String> fromOut, List<String> urlOut, String prefix) {
+        if (playFrom == null || playUrl == null) return;
+        String[] fromArr = playFrom.split("\\$\\$\\$");
+        String[] urlArr = playUrl.split("\\$\\$\\$");
+        int n = Math.min(fromArr.length, urlArr.length);
+        for (int i = 0; i < n; i++) {
+            String from = fromArr[i].trim();
+            String episodes = urlArr[i].trim();
+            if (from.isEmpty() || episodes.isEmpty()) continue;
+            String[] epArr = episodes.split("#");
+            boolean hasDirectEp = false;
+            for (String ep : epArr) {
+                String[] parts = ep.split("\\$");
+                String url = parts.length > 1 ? parts[parts.length - 1] : parts[0];
+                String lower = url.toLowerCase();
+                if (lower.contains(".m3u8") || lower.contains(".mp4")) { hasDirectEp = true; break; }
+            }
+            if (!hasDirectEp) continue;
+            fromOut.add(prefix == null ? from : "[" + prefix + "]" + from);
+            urlOut.add(episodes);
+        }
     }
 
     // 片名+年份+类型在 Wsyzy 主源候选里打分选最优。
