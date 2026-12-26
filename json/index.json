@@ -92,10 +92,10 @@
       "ext": "{\"sources\":[]}"
     },
     {
-      "key": "DuBoKuFusion",
-      "name": "独播库融合",
+      "key": "DuBoKuPlus",
+      "name": "独播优选",
       "type": 3,
-      "api": "csp_DuBoKuFusion",
+      "api": "csp_DuBoKuPlus",
       "searchable": 1,
       "filterable": 1,
       "changeable": 1
