@@ -20,6 +20,8 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -79,28 +81,65 @@ public class DoubanWsyzy extends Spider {
     // 必须在 PROGRESSIVE_SOURCES 之后声明，否则静态初始化先拿到 null
     private static volatile ExtraSource[] progressiveSources = PROGRESSIVE_SOURCES;
 
+    // ---- 谁排第一谁做主线路（b6 壳子协议）----
+    // 壳子在 detailContent 前反射调用 b6SetFlagOrder(json)，json 为用户自定义线路名顺序
+    // 数组，如 ["备暴风","jjm3u8"] 或 ["[备暴风]bfzym3u8","jjm3u8"]（壳子存的实际线路名）。
+    // 排第一的源做主搜索/详情先返回，其余源（含原主源 jjm3u8）后台渐进补；
+    // 排第一的源没匹配/失败自动退下一家做主。没传顺序（别的壳子）退回 jjm3u8 主源现有行为。
+    // 静态字段：壳子 JarLoader 虽按 siteKey 缓存实例，但设置与详情未必同一实例，
+    // 静态保存最稳妥；壳子每次详情前都会调用，空数组即清除，不留过期顺序。
+    private static volatile List<String> flagOrder = new ArrayList<>();
+    // 原主源也包装成一个源参与排序：label 即其线路名 jjm3u8，线路不加 [label] 前缀
+    private static final ExtraSource MAIN_SOURCE =
+            new ExtraSource("jjm3u8", WSZY_MAIN_API, SearchMode.PROVIDE_VOD, "", true);
+
     private static class ExtraSource {
         final String label;
         final String baseUrl;
         final SearchMode mode;
         final String detailPath;
+        final boolean main;
 
         ExtraSource(String label, String baseUrl, SearchMode mode) {
             this(label, baseUrl, mode, "");
         }
 
         ExtraSource(String label, String baseUrl, SearchMode mode, String detailPath) {
+            this(label, baseUrl, mode, detailPath, false);
+        }
+
+        ExtraSource(String label, String baseUrl, SearchMode mode, String detailPath, boolean main) {
             this.label = label;
             this.baseUrl = baseUrl;
             this.mode = mode;
             this.detailPath = detailPath == null ? "" : detailPath;
+            this.main = main;
         }
     }
 
     private static class ExtraResult {
         final String label;
         final List<String[]> lines;
-        ExtraResult(String label, List<String[]> lines) { this.label = label; this.lines = lines; }
+        final JSONObject vod;
+        ExtraResult(String label, List<String[]> lines, JSONObject vod) {
+            this.label = label; this.lines = lines; this.vod = vod;
+        }
+    }
+
+    // 按 flag 顺序选出的主源及其线路，background 为排在其后、后台渐进补的源
+    private static class Winner {
+        final ExtraSource src;
+        final JSONObject item;
+        final List<String[]> lines;
+        final List<ExtraSource> background;
+        final String title;
+        final String year;
+        final String typeName;
+        Winner(ExtraSource src, JSONObject item, List<String[]> lines, List<ExtraSource> background,
+               String title, String year, String typeName) {
+            this.src = src; this.item = item; this.lines = lines; this.background = background;
+            this.title = title; this.year = year; this.typeName = typeName;
+        }
     }
 
     // 一次渐进详情的后台收集状态；pending/remaining 读写都持 session 锁，
@@ -113,6 +152,8 @@ public class DoubanWsyzy extends Spider {
         int remaining;
         final List<String[]> pending = new ArrayList<>();
         ExecutorService pool;
+        // 主源在后台补时按已知 id 直取详情，不再按片名搜索（精确匹配可能搜不到）
+        String mainMatchId;
 
         ProgressiveSession(String token, String title, int total) {
             this.token = token;
@@ -284,7 +325,21 @@ public class DoubanWsyzy extends Spider {
         String id = ids == null || ids.isEmpty() ? "" : ids.get(0);
         // 纯数字 id（Wsyzy 降级搜索结果）：支持渐进则主线路先回+后台补副源，否则走 Wsyzy 详情等齐
         if (id.matches("\\d+")) {
-            String progressive = tryProgressiveDetail(id);
+            List<String> order = flagOrder;
+            List<ExtraSource> ordered = orderedSources(order);
+            if (!order.isEmpty() && !ordered.isEmpty() && !ordered.get(0).main) {
+                // 副源排第一：先取主源详情拿到片名/年份/类型，再按顺序选主源
+                JSONObject mainItem = fetchMainItem(id);
+                if (mainItem != null) {
+                    Winner winner = findWinner(mainItem.optString("vod_name"), mainItem.optString("vod_year"),
+                            mainItem.optString("type_name"), ordered, id, mainItem);
+                    if (winner != null) return buildWinnerDetail(winner, id);
+                }
+                SpiderDebug.log("[豆瓣] flag order ordered detail failed id=" + id + " fallback main");
+            } else if (!order.isEmpty()) {
+                SpiderDebug.log("[豆瓣] flag order=" + order + " main src=jjm3u8 id=" + id);
+            }
+            String progressive = tryProgressiveDetail(id, null);
             return progressive != null ? progressive : wsyzy.detailContent(ids);
         }
 
@@ -307,7 +362,18 @@ public class DoubanWsyzy extends Spider {
         String cacheKey = normalize(title) + "|" + year + "|" + type;
         String matchId = title.isEmpty() ? null : MATCH_CACHE.get(cacheKey);
         final String fTitle = title, fYear = year, fType = type, fDbId = dbId;
-        ExecutorService pool = Executors.newFixedThreadPool(2);
+        // 谁排第一谁做主：副源排第一时，其主搜索与元数据/主源匹配并行，不串行等主源
+        final List<String> order = flagOrder;
+        final List<ExtraSource> ordered = orderedSources(order);
+        final boolean extraFirst = !order.isEmpty() && !ordered.isEmpty() && !ordered.get(0).main;
+        if (!order.isEmpty()) {
+            SpiderDebug.log("[豆瓣] flag order=" + order + " candidates=" + sourceLabels(ordered)
+                    + " title=" + title);
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        Future<Winner> winnerFuture = (extraFirst && !title.isEmpty())
+                ? pool.submit((Callable<Winner>) () -> findWinner(fTitle, fYear, typeNameOf(fType), ordered, null, null))
+                : null;
         Future<JSONObject> metaFuture = pool.submit((Callable<JSONObject>) () -> {
             JSONObject m = fetchMeta(fType, fDbId);
             if (m == null && "movie".equals(fType)) m = fetchMeta("tv", fDbId);
@@ -331,8 +397,8 @@ public class DoubanWsyzy extends Spider {
                 SpiderDebug.log("[豆瓣] match wait failed: " + e.getClass().getSimpleName());
             }
         }
-        pool.shutdownNow();
         if (title.isEmpty()) {
+            pool.shutdownNow();
             SpiderDebug.log("[豆瓣] detail no title id=" + id);
             return Result.error("豆瓣条目信息缺失，无法匹配资源");
         }
@@ -341,6 +407,33 @@ public class DoubanWsyzy extends Spider {
             matchId = best[0]; matchName = best[1]; matchYear = best[2]; matchType = best.length > 3 ? best[3] : "";
             MATCH_CACHE.put(cacheKey, matchId);
         }
+        // 副源排第一：取并行选主结果；片名来自元数据时（未并行）在此顺序选主。
+        // 主源没匹配也不放弃：排第一的副源有片就能先返回，主源后台补/不补。
+        if (extraFirst && !title.isEmpty()) {
+            Winner winner = null;
+            if (winnerFuture != null) {
+                try { winner = winnerFuture.get(25, TimeUnit.SECONDS); } catch (Throwable e) {
+                    SpiderDebug.log("[豆瓣] flag order winner wait failed: " + e.getClass().getSimpleName());
+                }
+            } else {
+                winner = findWinner(title, year, typeNameOf(type), ordered, matchId, null);
+            }
+            if (winner == null && matchId == null) {
+                // 排在主源之后的副源还没试过（并行阶段到主源就停了），主源又没匹配，补试它们
+                winner = findWinner(title, year, typeNameOf(type), sourcesAfterMain(ordered), null, null);
+            }
+            if (winner != null) {
+                String detail = buildWinnerDetail(winner, matchId);
+                if (detail != null) {
+                    String result = overlayMeta(detail, meta, title, year);
+                    SpiderDebug.log("[豆瓣] detail done main src=" + winner.src.label + " title=" + title
+                            + " cost=" + (System.currentTimeMillis() - t0) + "ms");
+                    return result;
+                }
+            }
+            SpiderDebug.log("[豆瓣] flag order extra-first failed title=" + title + " fallback main");
+        }
+        pool.shutdownNow();
         if (matchId == null) {
             SpiderDebug.log("[豆瓣] detail no match title=" + title + " year=" + year + " type=" + type + " cost=" + (System.currentTimeMillis() - t0) + "ms");
             Vod vod = new Vod(id, title, metaPic(meta), "资源站暂无此片");
@@ -363,31 +456,130 @@ public class DoubanWsyzy extends Spider {
             SpiderDebug.log("[豆瓣] detail cache hit id=" + matchId + " cost=" + (System.currentTimeMillis() - t0) + "ms");
             return cached[1];
         }
-        // 支持渐进：主线路先回、副源后台补；不支持/渐进失败：wsyzy.detailContent 等齐全部线路
-        String detail = tryProgressiveDetail(matchId);
-        if (detail == null) detail = wsyzy.detailContent(Arrays.asList(matchId));
-        String result = detail;
-        if (meta != null) {
-            try {
-                JSONObject root = new JSONObject(detail);
-                JSONArray list = root.optJSONArray("list");
-                if (list != null && list.length() > 0) {
-                    JSONObject vod = list.getJSONObject(0);
-                    // 元数据覆盖不能丢渐进 token，否则壳子不会轮询补副源
-                    String progressiveToken = vod.optString("b6_progressive");
-                    applyMetaJson(vod, meta, title, year);
-                    if (!progressiveToken.isEmpty()) vod.put("b6_progressive", progressiveToken);
-                    result = root.toString();
-                }
-            } catch (Throwable e) {
-                SpiderDebug.log("[豆瓣] detail meta overlay failed: " + e.getMessage());
-            }
+        // 支持渐进：主线路先回、副源后台补；不支持/渐进失败：wsyzy.detailContent 等齐全部线路。
+        // 有 flag 顺序且副源排第一但已失败时，后台只补排在主源之后的源（之前的已试过没匹配）。
+        if (!order.isEmpty() && !extraFirst) {
+            SpiderDebug.log("[豆瓣] flag order main src=jjm3u8 title=" + title);
         }
+        String detail = tryProgressiveDetail(matchId, extraFirst ? sourcesAfterMain(ordered) : null);
+        if (detail == null) detail = wsyzy.detailContent(Arrays.asList(matchId));
+        String result = overlayMeta(detail, meta, title, year);
         if (result != null && result.contains("vod_play_url") && !result.contains("b6_progressive")) {
             DETAIL_CACHE.put(matchId, new String[]{String.valueOf(System.currentTimeMillis()), result});
         }
         SpiderDebug.log("[豆瓣] detail done id=" + matchId + " cost=" + (System.currentTimeMillis() - t0) + "ms");
         return result;
+    }
+
+    /**
+     * 壳子在 detailContent 前反射调用（非 Spider 基类方法）：保存用户自定义线路名顺序。
+     * json 为线路名数组，如 ["备暴风","jjm3u8"] 或壳子存的实际线路名
+     * ["[备暴风]bfzym3u8","jjm3u8"]，两种写法都认。空数组/null 清除顺序；
+     * 解析失败保留旧顺序不崩。别的壳子不调用此方法，flagOrder 为空，走现有行为。
+     */
+    public void b6SetFlagOrder(String json) {
+        try {
+            List<String> names = new ArrayList<>();
+            if (json != null && !json.trim().isEmpty()) {
+                JSONArray arr = new JSONArray(json);
+                for (int i = 0; i < arr.length(); i++) {
+                    String name = arr.optString(i).trim();
+                    if (!name.isEmpty() && !names.contains(name)) names.add(name);
+                }
+            }
+            flagOrder = names;
+            SpiderDebug.log("[豆瓣] flag order=" + names);
+        } catch (Throwable e) {
+            SpiderDebug.log("[豆瓣] flag order parse failed json=" + json + " err="
+                    + e.getClass().getSimpleName() + ": " + e.getMessage() + " keep=" + flagOrder);
+        }
+    }
+
+    // 按 flag 顺序排源：排过的按顺序在前，未排过的保持原相对顺序（主源、副源列表序）追加。
+    // 无顺序时原样返回（主源第一），即现有行为。
+    private static List<ExtraSource> orderedSources(List<String> order) {
+        List<ExtraSource> all = new ArrayList<>();
+        all.add(MAIN_SOURCE);
+        all.addAll(Arrays.asList(progressiveSources));
+        if (order == null || order.isEmpty()) return all;
+        final Map<ExtraSource, Integer> rank = new HashMap<>();
+        for (ExtraSource src : all) {
+            int r = Integer.MAX_VALUE;
+            for (int i = 0; i < order.size(); i++) {
+                if (nameMatchesSource(order.get(i), src)) { r = i; break; }
+            }
+            rank.put(src, r);
+        }
+        // Collections.sort 稳定排序；不用 List.sort/Comparator.comparingInt（API 24+，Android 6 没有）
+        Collections.sort(all, new Comparator<ExtraSource>() {
+            @Override
+            public int compare(ExtraSource a, ExtraSource b) {
+                int ra = rank.get(a), rb = rank.get(b);
+                return ra < rb ? -1 : (ra == rb ? 0 : 1);
+            }
+        });
+        return all;
+    }
+
+    // 线路名 -> 源：[备暴风]bfzym3u8 / 备暴风 都对应副源 label；
+    // 裸线路名（jjm3u8 等主源原始组名）对应主源，与 vod_play_from 返回名称一致。
+    private static boolean nameMatchesSource(String name, ExtraSource src) {
+        if (name == null) return false;
+        String n = name.trim();
+        if (n.startsWith("[")) {
+            int end = n.indexOf(']');
+            if (end > 1) return !src.main && src.label.equals(n.substring(1, end).trim());
+            return false;
+        }
+        if (src.main) return !isExtraLabel(n);
+        return src.label.equals(n);
+    }
+
+    private static boolean isExtraLabel(String name) {
+        for (ExtraSource src : progressiveSources) if (src.label.equals(name)) return true;
+        return false;
+    }
+
+    private static List<ExtraSource> sourcesAfterMain(List<ExtraSource> ordered) {
+        List<ExtraSource> out = new ArrayList<>();
+        boolean after = false;
+        for (ExtraSource src : ordered) {
+            if (after) out.add(src);
+            if (src.main) after = true;
+        }
+        return out;
+    }
+
+    private static String sourceLabels(List<ExtraSource> srcs) {
+        StringBuilder sb = new StringBuilder();
+        for (ExtraSource src : srcs) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(src.label);
+        }
+        return sb.toString();
+    }
+
+    private static String typeNameOf(String type) {
+        return "movie".equals(type) ? "电影" : "电视剧";
+    }
+
+    // 豆瓣元数据覆盖详情 vod（保留渐进 token，否则壳子不会轮询补线路）
+    private String overlayMeta(String detail, JSONObject meta, String title, String year) {
+        if (detail == null || meta == null) return detail;
+        try {
+            JSONObject root = new JSONObject(detail);
+            JSONArray list = root.optJSONArray("list");
+            if (list != null && list.length() > 0) {
+                JSONObject vod = list.getJSONObject(0);
+                String progressiveToken = vod.optString("b6_progressive");
+                applyMetaJson(vod, meta, title, year);
+                if (!progressiveToken.isEmpty()) vod.put("b6_progressive", progressiveToken);
+                return root.toString();
+            }
+        } catch (Throwable e) {
+            SpiderDebug.log("[豆瓣] detail meta overlay failed: " + e.getMessage());
+        }
+        return detail;
     }
 
     /**
@@ -467,47 +659,93 @@ public class DoubanWsyzy extends Spider {
         return supported;
     }
 
-    // 渐进详情：自取主源详情只带主线路返回，副源后台收集。任何失败返回 null，调用方退回 wsyzy 等齐。
-    private String tryProgressiveDetail(String matchId) {
-        if (!progressiveSupported()) return null;
-        try {
-            ExtraSource[] srcs = progressiveSources;
-            if (srcs.length == 0) {
-                SpiderDebug.log("[Wsyzy] progressive no extra sources id=" + matchId);
-                return null;
+    // 按 flag 顺序依次试源选主：排第一的源先做主搜索/详情，没匹配/失败退下一家。
+    // matchId 为 null（并行阶段主源匹配未出）时试到主源就停，返回 null 交主线程走主源路径；
+    // 调用方在主源确无匹配后再用 sourcesAfterMain 补试主源之后的源。
+    private Winner findWinner(String title, String year, String typeName,
+                              List<ExtraSource> ordered, String matchId, JSONObject mainItem) {
+        for (int i = 0; i < ordered.size(); i++) {
+            ExtraSource src = ordered.get(i);
+            List<ExtraSource> background = new ArrayList<>(ordered.subList(i + 1, ordered.size()));
+            if (src.main) {
+                if (matchId == null) {
+                    SpiderDebug.log("[豆瓣] flag order main src=jjm3u8 deferred (match pending) title=" + title);
+                    return null;
+                }
+                JSONObject item = mainItem != null ? mainItem : fetchMainItem(matchId);
+                List<String[]> lines = item == null ? new ArrayList<String[]>() : mainLines(item);
+                if (lines.isEmpty()) {
+                    SpiderDebug.log("[豆瓣] flag order src=jjm3u8 no lines title=" + title + " next");
+                    continue;
+                }
+                SpiderDebug.log("[豆瓣] flag order main src=jjm3u8 title=" + title + " lines=" + lines.size());
+                return new Winner(src, item, lines, background, title,
+                        item.optString("vod_year").isEmpty() ? year : item.optString("vod_year"),
+                        item.optString("type_name").isEmpty() ? typeName : item.optString("type_name"));
             }
+            ExtraResult r = searchExtra(src, title, year, typeName);
+            if (r == null || r.lines.isEmpty()) {
+                SpiderDebug.log("[豆瓣] flag order src=" + src.label + " no match title=" + title + " next");
+                continue;
+            }
+            JSONObject item = r.vod;
+            SpiderDebug.log("[豆瓣] flag order main src=" + src.label + " title=" + title
+                    + " lines=" + r.lines.size() + " background=" + sourceLabels(background));
+            return new Winner(src, item, r.lines, background, title,
+                    item == null || item.optString("vod_year").isEmpty() ? year : item.optString("vod_year"),
+                    item == null || item.optString("type_name").isEmpty() ? typeName : item.optString("type_name"));
+        }
+        SpiderDebug.log("[豆瓣] flag order no winner title=" + title + " candidates=" + sourceLabels(ordered));
+        return null;
+    }
+
+    private JSONObject fetchMainItem(String matchId) {
+        try {
             JSONObject root = new JSONObject(OkHttp.string(WSZY_MAIN_API + "?ac=detail&ids=" + matchId));
             JSONArray list = root.optJSONArray("list");
             if (list == null || list.length() == 0) {
                 SpiderDebug.log("[Wsyzy] progressive main empty id=" + matchId);
                 return null;
             }
-            JSONObject item = list.getJSONObject(0);
-            String title = item.optString("vod_name");
-            List<String> fromList = new ArrayList<>();
-            List<String> urlList = new ArrayList<>();
-            splitPlayLines(item.optString("vod_play_from"), item.optString("vod_play_url"), fromList, urlList, null);
-            String token = startProgressive(srcs, title, item.optString("vod_year"), item.optString("type_name"));
-            JSONObject vod = new JSONObject();
-            vod.put("vod_id", item.optString("vod_id"));
-            vod.put("vod_name", title);
-            vod.put("vod_pic", item.optString("vod_pic"));
-            vod.put("type_name", item.optString("type_name"));
-            vod.put("vod_year", item.optString("vod_year"));
-            vod.put("vod_area", item.optString("vod_area"));
-            vod.put("vod_director", item.optString("vod_director"));
-            vod.put("vod_actor", item.optString("vod_actor"));
-            vod.put("vod_remarks", item.optString("vod_remarks"));
-            vod.put("vod_content", item.optString("vod_content"));
-            vod.put("vod_play_from", joinGroups(fromList));
-            vod.put("vod_play_url", joinGroups(urlList));
-            vod.put("b6_progressive", token);
-            JSONObject result = new JSONObject();
-            result.put("list", new JSONArray().put(vod));
-            result.put("parse", 0);
-            SpiderDebug.log("[Wsyzy] progressive detail title=" + title + " mainLines=" + fromList.size()
-                    + " extraSrcs=" + srcs.length + " token=" + token + " via DoubanWsyzy");
-            return result.toString();
+            return list.getJSONObject(0);
+        } catch (Throwable e) {
+            SpiderDebug.log("[Wsyzy] progressive main fetch failed id=" + matchId + " err="
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static List<String[]> mainLines(JSONObject item) {
+        List<String> fromList = new ArrayList<>();
+        List<String> urlList = new ArrayList<>();
+        splitPlayLines(item.optString("vod_play_from"), item.optString("vod_play_url"), fromList, urlList, null);
+        List<String[]> lines = new ArrayList<>();
+        for (int i = 0; i < fromList.size(); i++) lines.add(new String[]{fromList.get(i), urlList.get(i)});
+        return lines;
+    }
+
+    // 渐进详情：自取主源详情只带主线路返回，副源后台收集。任何失败返回 null，调用方退回 wsyzy 等齐。
+    // backgroundOverride 非 null 时只补这些源（flag 顺序下排在主源之后的源），可为空（主线路单独返回）。
+    private String tryProgressiveDetail(String matchId, List<ExtraSource> backgroundOverride) {
+        if (!progressiveSupported()) return null;
+        try {
+            List<ExtraSource> background = backgroundOverride != null
+                    ? backgroundOverride : Arrays.asList(progressiveSources);
+            if (backgroundOverride == null && background.isEmpty()) {
+                SpiderDebug.log("[Wsyzy] progressive no extra sources id=" + matchId);
+                return null;
+            }
+            JSONObject item = fetchMainItem(matchId);
+            if (item == null) return null;
+            List<String[]> lines = mainLines(item);
+            if (lines.isEmpty()) {
+                SpiderDebug.log("[Wsyzy] progressive main no direct lines id=" + matchId
+                        + " title=" + item.optString("vod_name"));
+                return null;
+            }
+            Winner winner = new Winner(MAIN_SOURCE, item, lines, background,
+                    item.optString("vod_name"), item.optString("vod_year"), item.optString("type_name"));
+            return buildWinnerDetail(winner, matchId);
         } catch (Throwable e) {
             SpiderDebug.log("[Wsyzy] progressive detail failed id=" + matchId + " err="
                     + e.getClass().getSimpleName() + ": " + e.getMessage());
@@ -515,12 +753,90 @@ public class DoubanWsyzy extends Spider {
         }
     }
 
+    // 主源线路先返回，其余源后台渐进补（壳子不支持渐进时同步等齐 4.5s 一次性返回）。
+    // vod_id 优先用主源 matchId，避免换主源后历史/收藏按 vod_id 分裂。
+    private String buildWinnerDetail(Winner winner, String matchId) {
+        try {
+            List<String[]> allLines = new ArrayList<>(winner.lines);
+            String token = null;
+            if (!winner.background.isEmpty()) {
+                ExtraSource[] bg = winner.background.toArray(new ExtraSource[0]);
+                if (progressiveSupported()) {
+                    token = startProgressive(bg, winner.title, winner.year, winner.typeName, matchId);
+                } else {
+                    allLines.addAll(collectSync(bg, winner.title, winner.year, winner.typeName, matchId));
+                }
+            }
+            JSONObject item = winner.item;
+            List<String> fromList = new ArrayList<>();
+            List<String> urlList = new ArrayList<>();
+            for (String[] pair : allLines) { fromList.add(pair[0]); urlList.add(pair[1]); }
+            JSONObject vod = new JSONObject();
+            vod.put("vod_id", matchId != null ? matchId : (item == null ? "" : item.optString("vod_id")));
+            vod.put("vod_name", item == null || item.optString("vod_name").isEmpty()
+                    ? winner.title : item.optString("vod_name"));
+            vod.put("vod_pic", item == null ? "" : item.optString("vod_pic"));
+            vod.put("type_name", item == null ? winner.typeName : item.optString("type_name"));
+            vod.put("vod_year", item == null ? winner.year : item.optString("vod_year"));
+            vod.put("vod_area", item == null ? "" : item.optString("vod_area"));
+            vod.put("vod_director", item == null ? "" : item.optString("vod_director"));
+            vod.put("vod_actor", item == null ? "" : item.optString("vod_actor"));
+            vod.put("vod_remarks", item == null ? "" : item.optString("vod_remarks"));
+            vod.put("vod_content", item == null ? "" : item.optString("vod_content"));
+            vod.put("vod_play_from", joinGroups(fromList));
+            vod.put("vod_play_url", joinGroups(urlList));
+            if (token != null) vod.put("b6_progressive", token);
+            JSONObject result = new JSONObject();
+            result.put("list", new JSONArray().put(vod));
+            result.put("parse", 0);
+            SpiderDebug.log("[Wsyzy] progressive detail title=" + winner.title + " main src=" + winner.src.label
+                    + " mainLines=" + winner.lines.size() + " totalLines=" + allLines.size()
+                    + " background=" + sourceLabels(winner.background) + " token=" + token + " via DoubanWsyzy");
+            return result.toString();
+        } catch (Throwable e) {
+            SpiderDebug.log("[豆瓣] flag order build detail failed main src=" + winner.src.label
+                    + " title=" + winner.title + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    // 壳子不支持渐进时的等齐收集：复用后台 session，同步等到全部完成或 4.5s 截止
+    private List<String[]> collectSync(ExtraSource[] srcs, String title, String year,
+                                       String typeName, String matchId) {
+        List<String[]> out = new ArrayList<>();
+        String token = startProgressive(srcs, title, year, typeName, matchId);
+        ProgressiveSession session = PROGRESSIVE_SESSIONS.get(token);
+        if (session == null) return out;
+        long deadline = System.currentTimeMillis() + PROGRESSIVE_PAGE_TIMEOUT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            synchronized (session) {
+                out.addAll(session.pending);
+                session.pending.clear();
+                if (session.remaining <= 0) break;
+            }
+            try { Thread.sleep(100); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        synchronized (session) {
+            out.addAll(session.pending);
+            session.pending.clear();
+        }
+        PROGRESSIVE_SESSIONS.remove(token);
+        ExecutorService pool = session.pool;
+        if (pool != null) pool.shutdownNow();
+        SpiderDebug.log("[豆瓣] flag order sync collect title=" + title + " groups=" + out.size());
+        return out;
+    }
+
     // 后台并行收集副源：完成一组即入队，progressiveLines 可立即取走；不阻塞详情返回。
     private String startProgressive(final ExtraSource[] srcs, final String title,
-                                    final String year, final String typeName) {
+                                    final String year, final String typeName, String matchId) {
         cleanupProgressiveSessions();
         final String token = "b6p-" + System.currentTimeMillis() + "-" + PROGRESSIVE_SEQ.incrementAndGet();
         final ProgressiveSession session = new ProgressiveSession(token, title, srcs.length);
+        session.mainMatchId = matchId;
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, srcs.length));
         session.pool = pool;
         PROGRESSIVE_SESSIONS.put(token, session);
@@ -530,8 +846,16 @@ public class DoubanWsyzy extends Spider {
                 public void run() {
                     List<String[]> lines = new ArrayList<>();
                     try {
-                        ExtraResult r = searchExtra(src, title, year, typeName);
-                        if (r != null && r.lines != null) lines = r.lines;
+                        if (src.main && session.mainMatchId != null) {
+                            // 原主源后台补：按已知 id 直取详情，线路名保持 jjm3u8 原样不加前缀
+                            JSONObject item = fetchMainItem(session.mainMatchId);
+                            if (item != null) lines = mainLines(item);
+                            SpiderDebug.log("[豆瓣] flag order background main src=jjm3u8 title=" + title
+                                    + " lines=" + lines.size());
+                        } else {
+                            ExtraResult r = searchExtra(src, title, year, typeName);
+                            if (r != null && r.lines != null) lines = r.lines;
+                        }
                     } catch (Throwable e) {
                         SpiderDebug.log("[Wsyzy] progressive src failed src=" + src.label
                                 + " title=" + title + " err=" + e.getClass().getSimpleName()
@@ -602,6 +926,9 @@ public class DoubanWsyzy extends Spider {
         List<String[]> out = new ArrayList<>();
         long start = System.currentTimeMillis();
         String reason = "no-exact";
+        JSONObject hitVod = null;
+        // 主源线路不加 [label] 前缀（保持 jjm3u8 原名），副源加 [备X] 前缀
+        String prefix = src.main ? null : src.label;
         try {
             String wd = URLEncoder.encode(title, "UTF-8");
             String target = normalize(title);
@@ -620,7 +947,8 @@ public class DoubanWsyzy extends Spider {
                         if (dList == null || dList.length() == 0) { reason = "detail-empty"; continue; }
                         JSONObject extraVod = dList.getJSONObject(0);
                         if (!typeOk(extraVod, wantType)) { reason = "type-reject:" + extraVod.optString("type_name"); continue; }
-                        addLines(out, extraVod, src.label);
+                        hitVod = extraVod;
+                        addLines(out, extraVod, prefix);
                         reason = out.isEmpty() ? "lines-filtered" : "hit";
                         break;
                     }
@@ -636,7 +964,8 @@ public class DoubanWsyzy extends Spider {
                         JSONArray dList = dObj.optJSONArray("list");
                         if (dList != null && dList.length() > 0) best = dList.getJSONObject(0);
                     }
-                    addLines(out, best, src.label);
+                    hitVod = best;
+                    addLines(out, best, prefix);
                     reason = out.isEmpty() ? "lines-filtered" : "hit";
                 }
             }
@@ -645,7 +974,7 @@ public class DoubanWsyzy extends Spider {
         }
         SpiderDebug.log("[Wsyzy] progressive extra src=" + src.label + " title=" + title + " lines=" + out.size()
                 + " reason=" + reason + " cost=" + (System.currentTimeMillis() - start) + "ms");
-        return new ExtraResult(src.label, out);
+        return new ExtraResult(src.label, out, hitVod);
     }
 
     private static JSONObject searchExtraPages(ExtraSource src, String wd, String target,
