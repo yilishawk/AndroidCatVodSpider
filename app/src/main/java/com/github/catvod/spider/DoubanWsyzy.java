@@ -59,6 +59,9 @@ public class DoubanWsyzy extends Spider {
     private static final String WSZY_MAIN_API = "http://caiji.jjzyapi.com/api.php/provide/vod";
     private static final int PROGRESSIVE_PAGE_TIMEOUT_MS = 4500;
     private static final int PROGRESSIVE_MAX_PAGES = 4;
+    // 单个副源搜索总时限：慢源（如备暴风逐页超时）到点即放弃，不拖轮询 done；
+    // 第一页超时/失败更直接放弃该源，不再等后续页、不查 3-4 页
+    private static final long PROGRESSIVE_SRC_TIMEOUT_MS = 6000;
     // 后台收集安全截止：超过则 progressiveLines 报 done=true，慢源放弃（正常远早于此完成）
     private static final long PROGRESSIVE_DEADLINE_MS = 30000;
     // session 保留时长：done 后仍保留，迟到的轮询还能取走增量；过期清理防泄漏
@@ -954,9 +957,14 @@ public class DoubanWsyzy extends Spider {
                     }
                 }
             } else {
-                JSONObject best = searchExtraPages(src, wd, target, year, wantType, 1, 2);
-                if (best == null) {
-                    best = searchExtraPages(src, wd, target, year, wantType, 3, PROGRESSIVE_MAX_PAGES);
+                long deadline = start + PROGRESSIVE_SRC_TIMEOUT_MS;
+                boolean[] firstPageFailed = new boolean[1];
+                JSONObject best = searchExtraPages(src, wd, target, year, wantType, 1, 2, deadline, firstPageFailed);
+                if (best == null && firstPageFailed[0]) {
+                    // 第一页就超时/失败：该源大概率不可用，放弃，不再试 3-4 页拖尾
+                    reason = "first-page-fail";
+                } else if (best == null) {
+                    best = searchExtraPages(src, wd, target, year, wantType, 3, PROGRESSIVE_MAX_PAGES, deadline, null);
                 }
                 if (best != null) {
                     if (best.optString("vod_play_url").isEmpty()) {
@@ -977,8 +985,11 @@ public class DoubanWsyzy extends Spider {
         return new ExtraResult(src.label, out, hitVod);
     }
 
+    // deadline 为该源总时限（绝对时间）；firstPageFailed 非 null 时回填第 1 页是否超时/失败，
+    // 失败则放弃该源：同批后续页只收已返回的，未返回的直接取消，不再串行等满每页超时。
     private static JSONObject searchExtraPages(ExtraSource src, String wd, String target,
-                                               String year, String wantType, int fromPage, int toPage) {
+                                               String year, String wantType, int fromPage, int toPage,
+                                               long deadline, boolean[] firstPageFailed) {
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, toPage - fromPage + 1));
         try {
             List<Future<JSONObject>> futures = new ArrayList<>();
@@ -991,16 +1002,35 @@ public class DoubanWsyzy extends Spider {
             }
             JSONObject best = null;
             int bestScore = -1;
-            for (Future<JSONObject> f : futures) {
+            boolean abandon = false;
+            for (int i = 0; i < futures.size(); i++) {
+                int page = fromPage + i;
+                Future<JSONObject> f = futures.get(i);
+                if (abandon && !f.isDone()) {
+                    f.cancel(true);
+                    continue;
+                }
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0) {
+                    SpiderDebug.log("[Wsyzy] progressive extra src timeout src=" + src.label
+                            + " page=" + page + " abandon");
+                    if (page == 1 && firstPageFailed != null) firstPageFailed[0] = true;
+                    break;
+                }
                 try {
-                    JSONObject cand = f.get(PROGRESSIVE_PAGE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    JSONObject cand = f.get(Math.min(PROGRESSIVE_PAGE_TIMEOUT_MS, remain), TimeUnit.MILLISECONDS);
                     if (cand == null) continue;
                     int score = year.isEmpty() || cand.optString("vod_year").isEmpty() ? 0
                             : (year.equals(cand.optString("vod_year")) ? 10 : -10);
                     if (score > bestScore) { bestScore = score; best = cand; }
                 } catch (Throwable e) {
                     SpiderDebug.log("[Wsyzy] progressive extra page fail src=" + src.label
+                            + " page=" + page
                             + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                    if (page == 1) {
+                        if (firstPageFailed != null) firstPageFailed[0] = true;
+                        abandon = true;
+                    }
                 }
             }
             return best;
