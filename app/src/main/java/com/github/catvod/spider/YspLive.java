@@ -1237,9 +1237,15 @@ public class YspLive {
                     phInvalidateTicket(liveId, url);
                     throw new Exception("phoenix bad live_url");
                 }
-                Map<String, String> headers = phHeaders();
-                headers.put("Accept", "*/*");
-                YspHttp.StreamResult stream = YspHttp.openStream(url, headers, 15_000L);
+                // 流请求不带浏览器头，对齐 ysp 的 getStreaming(emptyMap)：
+                // ysp 同源单连接持续整转非常流畅，jar 带 Chrome UA/Referer/
+                // fengshows-client 时上游只回约 52KB/2 秒的块就 EOF（真机日志），
+                // 疑似被当网页播放器走分块模式。api 取票仍带 phHeaders。
+                YspHttp.StreamResult stream = YspHttp.openStream(url, null, 60_000L);
+                SpiderDebug.log("[YSP] phoenix open ref=" + slug + " code=" + stream.code
+                        + " contentLength=" + stream.headers.get("content-length")
+                        + " transferEncoding=" + stream.headers.get("transfer-encoding")
+                        + " contentType=" + stream.headers.get("content-type"));
                 if (stream.code >= 200 && stream.code < 300) {
                     phResetStreamState(liveId);
                     return stream;
@@ -1285,10 +1291,11 @@ public class YspLive {
      * 旧版拉取式中继在每次突发流正常 EOF 后固定 sleep 2 秒再重连，
      * 周期约 2.4 秒只供约 50KB（约 170kbps），跟不上播放码率而卡顿；
      * 突发流本身约 0.4 秒即可取完，空窗全是 sleep 造成的。
-     * 新版：生产者线程连续取突发流（EOF 立即重连、零间隔）入队，
-     * 播放器从队列消费；起播先攒约 8 秒媒体缓冲，并按媒体时间戳
-     * 匀速供流（不让播放器瞬间抽干队列追到直播边缘），队列水位
-     * 保持约 6-8 秒吸收突发供流抖动；生产者领先超 9 秒时节流。
+     * 新版：生产者线程连续取突发流（EOF 立即重连）入队，播放器从
+     * 队列消费；起播只攒约 2 秒媒体快速出画，之后不匀速、边到边供，
+     * 让播放器自己攒缓冲（对齐 ysp 单连接整转，v5 匀速供流让播放器
+     * 侧水位≈0 而卡顿）；生产者领先超 9 秒时节流，整块重复时等
+     * 800ms 再重连。
      * 取票仍走缓存票据（约 2 次/分钟），重连不打 api，不加重限流。
      * 重叠窗口去重：音/视频分别记已转发时间戳水位，只转发水位之后
      * 的标签；同水位标签用内容哈希区分重复与同刻不同帧。时间戳为
@@ -1298,8 +1305,8 @@ public class YspLive {
      */
     private static class PhoenixRelay extends InputStream {
         private static final int QUEUE_CAP_BYTES = 6 * 1024 * 1024;
-        private static final long PREBUFFER_MEDIA_MS = 8_000L;
-        private static final long PREBUFFER_MAX_WAIT_MS = 15_000L;
+        private static final long PREBUFFER_MEDIA_MS = 2_000L;
+        private static final long PREBUFFER_MAX_WAIT_MS = 4_000L;
         private static final long PRODUCER_THROTTLE_AHEAD_MS = 9_000L;
 
         private final String slug;
@@ -1557,6 +1564,14 @@ public class YspLive {
                                 + " wmA=" + watermark[0] + " wmV=" + watermark[1]
                                 + " reconnects=" + reconnects);
                         backoffMs = 500L;
+                        // 整块都是重复窗口（上游约 2 秒发布一块，同块反复返回）：
+                        // 等 800ms 再重连，别每约 350ms 把同一块下载一遍，
+                        // 既无新媒体又加重上游/403 压力。
+                        if (burstBytes > 0 && forwardedTags == burstForwarded0 && !closed) {
+                            try { Thread.sleep(800L); } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt(); break;
+                            }
+                        }
                     } catch (Exception ex) {
                         if (closed) { endReason = "client-close"; break; }
                         if (!phIsCurrent(slug, generation)) { endReason = "superseded"; break; }
@@ -1629,8 +1644,9 @@ public class YspLive {
                     lastServedTs = ts;
                 queue.notifyAll();
             }
-            // 匀速供流在锁外等待，避免阻塞生产者入队
-            pace(buf);
+            // 不匀速供流：对齐 ysp 边读边转发，让播放器自己攒缓冲吸收抖动。
+            // v5 匀速把缓冲留在代理队列里，播放器侧水位≈0，上游一抖就卡
+            // （真机日志 aheadMs=8000 但 supply rateKbps=70、13 秒 client-close）。
             long now = System.currentTimeMillis();
             if (now - lastLogAt >= 10_000L) {
                 long rateKbps = (served - lastLogServed) * 8 / Math.max(1, now - lastLogAt);
@@ -1692,7 +1708,7 @@ public class YspLive {
             }
             int generation = phNextGeneration(e.slug);
             YspHttp.StreamResult stream = phOpenBurst(e.slug, liveId);
-            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v5-paced-buffer ticket-cache");
+            SpiderDebug.log("[YSP] phoenix stream ref=" + e.slug + " quality=hd(480p guest) relay=pipeline-v6-ysp-style ticket-cache");
             Map<String, String> respHeaders = new HashMap<>();
             respHeaders.put("Cache-Control", "no-store");
             return new Object[]{200, "video/x-flv",
