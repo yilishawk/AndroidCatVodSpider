@@ -22,15 +22,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
-* 独播优选：DuBoKu 展示（home/分类/搜索），线路来自 Czzyv / GuaZi / JP 三源。
+* 独播优选：DuBoKu 展示（home/分类/搜索）+ 自身线路，另补 Czzyv / GuaZi / JP 三源线路。
 * 独立新类，原 DuBoKu/Czzyv/GuaZi/JP 文件不动。
 *
-* 详情：先取 DuBoKu 详情拿片名+年份+元数据，再按片名+年份匹配三源：
-* 排第一的源（b6SetFlagOrder 自定义顺序，默认橙子影视>瓜子线路>九州空间）做主源先返回，
-* 其余后台并行补，壳子轮询 progressiveLines(token) 取增量组（与 DoubanWsyzy 同协议）；
+* 详情：先取 DuBoKu 详情（片名+年份+元数据+自身线路，线路名固定「独播库」可排序）。
+* 没排线路时独播库自身线路做主线路先返回先播，不等三源搜索，橙子/瓜子/九州后台渐进补；
+* 排了线路时排第一的源（含独播库）搜索先行做主源，其余后台补，壳子轮询
+* progressiveLines(token) 取增量组（与 DoubanWsyzy 同协议）；
 * 主源没匹配自动退下一家；壳子不支持渐进时同步等齐（截止 SYNC_DEADLINE_MS）一次性返回。
-* 三源全没匹配时退回 DuBoKu 自身线路，不白屏。
-* 播放：集 id 带源前缀（CZ|/GZ|/JP|），playerContent 按前缀委托对应源（含其解析）。
+* 播放：集 id 带源前缀（DB|/CZ|/GZ|/JP|），playerContent 按前缀委托对应源（含其解析）。
 */
 public class DuBoKuPlus extends Spider {
 
@@ -57,7 +57,9 @@ this.key = key; this.label = label; this.spider = spider;
 }
 
 private List<Source> sources() {
+// 默认顺序：独播库自身线路第一（展示源搜索/详情先行），三源随后补
 return Arrays.asList(
+new Source("DB", "独播库", display),
 new Source("CZ", "橙子影视", czzyv),
 new Source("GZ", "瓜子线路", guazi),
 new Source("JP", "九州空间", jp));
@@ -158,6 +160,9 @@ if (meta == null) return displayDetail;
 String title = meta.optString("vod_name").trim();
 String year = yearOf(meta.optString("vod_year"));
 if (title.isEmpty()) return displayDetail;
+// 独播库自身线路（详情已拿到，不再搜索）；集 id 加 DB| 前缀
+List<String[]> displayLines = linesOf(new Source("DB", "独播库", display), meta);
+SpiderDebug.log("[独播优选] display lines=" + displayLines.size() + " title=" + title);
 
 List<Source> ordered = orderedSources();
 Source winner = null;
@@ -165,7 +170,7 @@ List<String[]> winnerLines = null;
 List<Source> background = new ArrayList<>();
 for (int i = 0; i < ordered.size(); i++) {
 Source src = ordered.get(i);
-List<String[]> lines = matchSource(src, title, year);
+List<String[]> lines = matchSource(src, title, year, displayLines);
 if (lines!= null &&!lines.isEmpty()) {
 winner = src;
 winnerLines = lines;
@@ -175,7 +180,7 @@ break;
 SpiderDebug.log("[独播优选] src=" + src.label + " no match title=" + title + " next");
 }
 if (winner == null) {
-SpiderDebug.log("[独播优选] no source matched title=" + title + " fallback DuBoKu lines");
+SpiderDebug.log("[独播优选] no source matched title=" + title + " fallback display detail");
 return displayDetail;
 }
 
@@ -183,12 +188,12 @@ List<String[]> allLines = new ArrayList<>(winnerLines);
 String token = null;
 if (!background.isEmpty()) {
 if (progressiveSupported()) {
-token = startProgressive(background, title, year);
+token = startProgressive(background, title, year, displayLines);
 } else {
-allLines.addAll(collectSync(background, title, year));
+allLines.addAll(collectSync(background, title, year, displayLines));
 }
 }
-// 元数据用 DuBoKu 展示侧，线路换三源
+// 元数据用 DuBoKu 展示侧，线路为独播库自身 + 三源（按排序）
 meta.put("vod_play_from", joinFrom(allLines));
 meta.put("vod_play_url", joinUrl(allLines));
 if (token!= null) meta.put("b6_progressive", token);
@@ -232,10 +237,12 @@ return "{\"done\":true,\"vod_play_from\":\"\",\"vod_play_url\":\"\"}";
 
 @Override
 public String playerContent(String flag, String id, List<String> vipFlags) throws Exception {
+if (id!= null && id.startsWith("DB|")) return display.playerContent(flag, id.substring(3), vipFlags);
 if (id!= null && id.startsWith("CZ|")) return czzyv.playerContent(flag, id.substring(3), vipFlags);
 if (id!= null && id.startsWith("GZ|")) return guazi.playerContent(flag, id.substring(3), vipFlags);
 if (id!= null && id.startsWith("JP|")) return jp.playerContent(flag, id.substring(3), vipFlags);
 // 无前缀：按线路名分发，兜底独播库自身线路
+if ("独播库".equals(flag)) return display.playerContent(flag, id, vipFlags);
 if ("橙子影视".equals(flag)) return czzyv.playerContent(flag, id, vipFlags);
 if ("瓜子线路".equals(flag)) return guazi.playerContent(flag, id, vipFlags);
 if ("九州空间".equals(flag)) return jp.playerContent(flag, id, vipFlags);
@@ -244,7 +251,16 @@ return display.playerContent(flag, id, vipFlags);
 
 // ---- 三源匹配：search -> 候选打分（片名+年份）-> detail 取线路 ----
 
-private List<String[]> matchSource(Source src, String title, String year) {
+private List<String[]> matchSource(Source src, String title, String year, List<String[]> displayLines) {
+if ("DB".equals(src.key)) {
+// 独播库自身线路已在展示详情里，不搜索、不等待
+if (displayLines!= null &&!displayLines.isEmpty()) {
+SpiderDebug.log("[独播优选] src=独播库 own lines=" + displayLines.size() + " title=" + title);
+return displayLines;
+}
+SpiderDebug.log("[独播优选] src=独播库 own lines empty title=" + title);
+return null;
+}
 try {
 String search = src.spider.searchContent(title, false);
 JSONArray list = listOf(search);
@@ -345,7 +361,7 @@ return out;
 
 // ---- 渐进收集（同 DoubanWsyzy 协议） ----
 
-private String startProgressive(final List<Source> background, final String title, final String year) {
+private String startProgressive(final List<Source> background, final String title, final String year, final List<String[]> displayLines) {
 cleanupSessions();
 final String token = "b6p-" + System.currentTimeMillis() + "-" + SEQ.incrementAndGet();
 final Session session = new Session(token, title, background.size());
@@ -357,7 +373,7 @@ pool.submit(new Runnable() {
 @Override public void run() {
 List<String[]> lines = new ArrayList<>();
 try {
-List<String[]> matched = matchSource(src, title, year);
+List<String[]> matched = matchSource(src, title, year, displayLines);
 if (matched!= null) lines = matched;
 } catch (Throwable e) {
 SpiderDebug.log("[独播优选] progressive src failed src=" + src.label
@@ -379,9 +395,9 @@ if (remaining <= 0 && session.pool!= null) session.pool.shutdown();
 return token;
 }
 
-private List<String[]> collectSync(List<Source> background, String title, String year) {
+private List<String[]> collectSync(List<Source> background, String title, String year, List<String[]> displayLines) {
 List<String[]> out = new ArrayList<>();
-String token = startProgressive(background, title, year);
+String token = startProgressive(background, title, year, displayLines);
 Session session = SESSIONS.get(token);
 if (session == null) return out;
 long deadline = System.currentTimeMillis() + SYNC_DEADLINE_MS;
