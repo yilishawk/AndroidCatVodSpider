@@ -102,15 +102,6 @@ public class Proxy {
                 return errorResponse(500, "ysp failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         }
-        if ("sailei".equals(action) || "saileiPlay".equals(action)) {
-            SpiderDebug.log("proxy entry do=" + action + " channelId=" + params.get("channelId"));
-            try {
-                return SaileiLiveProxy.proxy(params);
-            } catch (Throwable e) {
-                SpiderDebug.log("proxy entry do=sailei failed: " + e.getClass().getName() + ": " + e.getMessage());
-                return errorResponse(500, "sailei failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
-            }
-        }
         log("📨 [Proxy] 收到请求: " + params);
         if ("getPoster".equals(action)) return handleGetPoster(params);
         if ("getTitle".equals(action)) return handleGetTitle(params);
