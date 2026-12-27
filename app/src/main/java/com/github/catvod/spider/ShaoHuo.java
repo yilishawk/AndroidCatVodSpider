@@ -572,55 +572,60 @@ public class ShaoHuo extends Spider {
                 return fallback.toString();
             }
 
-            Pattern urlPattern = Pattern.compile("var url = \"(.*?)\";");
-            Pattern tPattern   = Pattern.compile("var t = \"(.*?)\";");
-            Pattern keyPattern = Pattern.compile("var key = OKOK\\(\"(.*?)\"\\);");
-            Pattern eePattern  = Pattern.compile("const ee = (\\{.*?\\}) ;", Pattern.DOTALL);
-
-            Matcher urlMatcher = urlPattern.matcher(jxHtml);
-            Matcher tMatcher   = tPattern.matcher(jxHtml);
-            Matcher keyMatcher = keyPattern.matcher(jxHtml);
-            Matcher eeMatcher  = eePattern.matcher(jxHtml);
-
-            if (!urlMatcher.find() || !tMatcher.find() || !keyMatcher.find() || !eeMatcher.find()) {
-                SpiderDebug.log("[骚火电影] 缺少必要加密参数");
+            Pattern bootPattern = Pattern.compile("window\\.__HHJX_BOOTSTRAP__\\s*=\\s*(\\{.*?\\});", Pattern.DOTALL);
+            Matcher bootMatcher = bootPattern.matcher(jxHtml);
+            if (!bootMatcher.find()) {
+                SpiderDebug.log("[骚火电影] 未找到 HHJX BOOTSTRAP 参数");
                 return fallback.toString();
             }
 
-            String urlVal    = urlMatcher.group(1);
-            String tVal      = tMatcher.group(1);
-            String encodedKey = keyMatcher.group(1);
-            String eeStr     = eeMatcher.group(1);
-
-            JSONObject eeJson = new JSONObject(eeStr);
-            Map<String, String> eeDict = new HashMap<>();
-            Iterator<String> eeKeys = eeJson.keys();
-            while (eeKeys.hasNext()) {
-                String k = eeKeys.next();
-                eeDict.put(k, eeJson.getString(k));
-            }
-
-            String realKey = decodeKey(encodedKey, eeDict);
-            if (realKey == null || realKey.isEmpty()) {
-                SpiderDebug.log("[骚火电影] 解密失败");
+            JSONObject boot = new JSONObject(bootMatcher.group(1));
+            String bootUrl = boot.optString("url", "");
+            String bootKey = boot.optString("key", "");
+            if (bootUrl.isEmpty() || !boot.has("t") || bootKey.isEmpty()) {
+                SpiderDebug.log("[骚火电影] BOOTSTRAP 缺少必要参数");
                 return fallback.toString();
             }
 
-            String apiUrl = "https://hhjx.hhplayer.com/api.php";
-            Map<String, String> payload = new LinkedHashMap<>();
-            payload.put("url", urlVal);
-            payload.put("t",   tVal);
-            payload.put("key", realKey);
-            payload.put("act", "0");
-            payload.put("play","1");
+            JSONObject payload = new JSONObject();
+            payload.put("url", bootUrl);
+            payload.put("t", boot.opt("t"));
+            payload.put("key", bootKey);
+            payload.put("client_fallback", false);
 
+            String apiUrl = "https://hhjx.hhplayer.com/api/parse";
             Map<String, String> apiHeaders = new HashMap<>(headers);
-            apiHeaders.put("Origin",           "https://hhjx.hhplayer.com");
-            apiHeaders.put("Referer",           jxUrl);
-            apiHeaders.put("Content-Type",      "application/x-www-form-urlencoded; charset=UTF-8");
-            apiHeaders.put("X-Requested-With",  "XMLHttpRequest");
+            apiHeaders.put("Origin",       "https://hhjx.hhplayer.com");
+            apiHeaders.put("Referer",      jxUrl);
+            apiHeaders.put("Content-Type", "application/json");
 
-            String apiResponse = retryPost(apiUrl, payload, apiHeaders, 3);
+            String apiResponse = null;
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                try {
+                    SpiderDebug.log("[骚火电影] POST 请求 " + apiUrl + " (尝试 " + attempt + "/3)");
+                    RequestBody body = RequestBody.create(
+                            MediaType.parse("application/json; charset=UTF-8"),
+                            payload.toString()
+                    );
+                    Request request = new Request.Builder()
+                            .url(apiUrl)
+                            .post(body)
+                            .headers(Headers.of(apiHeaders))
+                            .build();
+                    try (Response response = client.newCall(request).execute()) {
+                        if (response.isSuccessful() && response.body() != null) {
+                            apiResponse = response.body().string();
+                            break;
+                        }
+                    }
+                } catch (Exception e) {
+                    SpiderDebug.log("[骚火电影] POST 失败 (尝试 " + attempt + "): " + e.getMessage());
+                    if (attempt == 3) {
+                        throw e;
+                    }
+                    Thread.sleep(1000L * (1 << attempt));
+                }
+            }
             if (apiResponse == null || apiResponse.isEmpty()) {
                 SpiderDebug.log("[骚火电影] API 请求失败");
                 return fallback.toString();
