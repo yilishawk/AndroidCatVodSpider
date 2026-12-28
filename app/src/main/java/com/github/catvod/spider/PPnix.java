@@ -11,6 +11,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 import com.github.catvod.bean.Class;
+import com.github.catvod.bean.Filter;
 import com.github.catvod.bean.Result;
 import com.github.catvod.bean.Vod;
 import com.github.catvod.crawler.Spider;
@@ -498,15 +499,79 @@ public class PPnix extends Spider {
         List<Class> classes = new ArrayList<>();
         classes.add(new Class("movie", "电影"));
         classes.add(new Class("tv", "电视剧"));
-        return Result.get().classes(classes).string();
+        // 分类骨架不依赖网络：筛选选项按站点分类页实测硬编码（2026-12-28）。
+        return Result.get().classes(classes)
+                .filters(filter ? buildFilters() : null)
+                .string();
+    }
+
+    /**
+     * 筛选维度与站点分类页一致：类型 / 国家 / 年代。
+     * URL 形态 /cn/{movie|tv}/{类型}-{国家}-{年代}-{页码0起}-.html，
+     * 空段即全部；组合筛选 + 翻页已实测（如 剧情-中国大陆-2026-0-）。
+     * 国家只收常用项（站点电影国家有上百个，全收电视上没法选），
+     * 年代收 2026–1995；类型与站点列表一致全收。
+     */
+    private LinkedHashMap<String, List<Filter>> buildFilters() {
+        LinkedHashMap<String, List<Filter>> filters = new LinkedHashMap<>();
+        filters.put("movie", categoryFilters(
+                new String[]{"剧情", "喜剧", "动作", "惊悚", "爱情", "犯罪", "冒险", "恐怖",
+                        "悬疑", "奇幻", "科幻", "动画", "战争", "传记", "历史", "家庭",
+                        "音乐", "同性", "纪录片", "歌舞", "运动", "古装", "灾难", "武侠",
+                        "西部", "儿童", "短片", "黑色电影", "戏曲"},
+                new String[]{"中国大陆", "中国香港", "台湾", "美国", "英国", "日本", "法国",
+                        "韩国", "德国", "加拿大", "意大利", "西班牙", "澳大利亚", "印度",
+                        "泰国", "俄罗斯", "新加坡", "马来西亚", "印度尼西亚", "越南",
+                        "菲律宾", "中国澳门"}));
+        filters.put("tv", categoryFilters(
+                new String[]{"剧情", "犯罪", "爱情", "悬疑", "喜剧", "惊悚", "奇幻", "动作",
+                        "科幻", "古装", "冒险", "恐怖", "动画", "历史", "战争", "同性",
+                        "西部", "武侠", "传记", "家庭", "真人秀", "运动", "短片", "灾难",
+                        "纪录片", "热血", "战斗"},
+                new String[]{"中国大陆", "美国", "韩国", "日本", "英国", "台湾", "中国香港",
+                        "泰国", "法国", "新加坡", "澳大利亚", "波兰", "哥伦比亚", "加拿大",
+                        "马来西亚", "阿根廷", "墨西哥", "南非", "丹麦"}));
+        return filters;
+    }
+
+    private List<Filter> categoryFilters(String[] genres, String[] countries) {
+        List<Filter> list = new ArrayList<>();
+        list.add(new Filter("type", "类型", filterValues(genres)));
+        list.add(new Filter("area", "国家", filterValues(countries)));
+        List<Filter.Value> years = new ArrayList<>();
+        years.add(new Filter.Value("全部", ""));
+        for (int y = 2026; y >= 1995; y--) {
+            years.add(new Filter.Value(String.valueOf(y), String.valueOf(y)));
+        }
+        list.add(new Filter("year", "年代", years));
+        return list;
+    }
+
+    private List<Filter.Value> filterValues(String[] names) {
+        List<Filter.Value> values = new ArrayList<>();
+        values.add(new Filter.Value("全部", ""));
+        for (String name : names) values.add(new Filter.Value(name, name));
+        return values;
     }
 
     @Override
     public String categoryContent(String tid, String pg, boolean filter,
                                   HashMap<String, String> extend) throws Exception {
-        int page = Integer.parseInt(pg);
+        int page = 1;
+        try {
+            page = Math.max(1, Integer.parseInt(pg));
+        } catch (Exception ignored) {
+        }
         int pageIndex = page - 1;
-        String url = HOST + "/cn/" + tid + "/---" + pageIndex + "-.html";
+        String type = filterSegment(extend, "type");
+        String area = filterSegment(extend, "area");
+        String year = filterSegment(extend, "year");
+        // 无筛选时与旧 URL 完全一致：/cn/{tid}/---{pageIndex}-.html
+        String url = HOST + "/cn/" + tid + "/"
+                + encodeSegment(type) + "-" + encodeSegment(area) + "-"
+                + encodeSegment(year) + "-" + pageIndex + "-.html";
+        log("category tid=" + tid + " pg=" + page
+                + " type=" + type + " area=" + area + " year=" + year);
         String html = httpGet(url);
         if (TextUtils.isEmpty(html)) {
             return Result.get().vod(new ArrayList<>()).page(page, page, 0, 0).string();
@@ -514,6 +579,24 @@ public class PPnix extends Spider {
         List<Vod> videos = parseList(html);
         int count = videos.isEmpty() ? page : page + 1;
         return Result.get().vod(videos).page(page, count, videos.size(), 0).string();
+    }
+
+    /** 取筛选值：null/全部 归一为空段；去掉会破坏 URL 分段的字符。 */
+    private String filterSegment(HashMap<String, String> extend, String key) {
+        if (extend == null) return "";
+        String value = extend.get(key);
+        if (value == null) return "";
+        value = value.trim().replace("-", "").replace("/", "").replace("\\", "");
+        return "全部".equals(value) ? "" : value;
+    }
+
+    private String encodeSegment(String segment) {
+        if (segment.isEmpty()) return "";
+        try {
+            return URLEncoder.encode(segment, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            return segment;
+        }
     }
 
     /** 分类/搜索共用列表解析（.lists-content ul li）。 */
