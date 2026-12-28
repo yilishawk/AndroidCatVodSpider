@@ -37,7 +37,7 @@ import java.util.regex.Pattern;
 public class Proxy {
 
     private static final int PROXY_PORT = 9978;
-    public static final StringBuilder sb = new StringBuilder("<div style='color:#888;'>---凱哥全能矩陣引擎已啟動---</div>");
+    public static final StringBuilder sb = new StringBuilder("<div style='color:#888;'>--- 凱哥全能矩陣引擎已啟動---</div>");
 
     // ====================== 缓存和线程池 ======================
     private static final ConcurrentHashMap<String, String> titleCache = new ConcurrentHashMap<>();
@@ -124,15 +124,6 @@ public class Proxy {
                 SpiderDebug.log("proxy entry do=ysp failed: " + e.getClass().getName() + ": " + e.getMessage()
                         + (e.getCause() != null ? " cause=" + e.getCause().getClass().getName() + ": " + e.getCause().getMessage() : ""));
                 return errorResponse(500, "ysp failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
-            }
-        }
-        if ("sailei".equals(action) || "saileiPlay".equals(action) || "saileiDiag".equals(action)) {
-            SpiderDebug.log("proxy entry do=" + action + " channelId=" + params.get("channelId"));
-            try {
-                return SaileiStandalone.proxy(params);
-            } catch (Throwable e) {
-                SpiderDebug.log("proxy entry do=sailei failed: " + e.getClass().getName() + ": " + e.getMessage());
-                return errorResponse(500, "sailei failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         }
         log("📨 [Proxy] 收到请求: " + params);
