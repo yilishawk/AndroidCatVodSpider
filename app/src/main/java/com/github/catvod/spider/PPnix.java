@@ -37,8 +37,9 @@ import java.util.regex.Pattern;
 
 /**
  * PPnix
- * WebView 过盾取 Cookie → OkHttp 合并 Set-Cookie → 分类/详情
- * 播放：走本地代理 do=proxyM3u8（代理负责改写 KEY 为二进制 + 段 302/301 跟跳转）
+ * 实测站点不发 cookie、无 UA/Referer 要求，直接 OkHttp GET 分类/搜索/详情
+ * 播放：走本地代理 do=proxyM3u8（代理校验 m3u8、改写 KEY 为二进制、
+ *       段走 {1-16}.ppnix.com 网关批次竞速 + 粘性最快网关）
  */
 public class PPnix extends Spider {
 
@@ -185,42 +186,36 @@ public class PPnix extends Spider {
     }
 
     private String httpGet(String url) {
+        // 实测（2026-12-28）站点全程不发 cookie、无 UA/Referer 要求，
+        // 不再同步 WebView 过盾、也不做 cookie 门控，直接 GET。
         log("GET " + url);
+        long start = System.currentTimeMillis();
+        okhttp3.Response resp = null;
         try {
-            if (!hasFreshCookie()) {
-                ensureCookieByWebView();
-            }
-            okhttp3.Response resp = OkHttp.newCall(url, getHeaders());
+            resp = OkHttp.newCall(url, getHeaders());
             if (resp == null) {
-                log("响应 null");
+                log("GET 响应 null url=" + url);
                 return "";
             }
             mergeSetCookie(resp);
             String html = resp.body() != null ? resp.body().string() : "";
-            resp.close();
-            log("GET len=" + html.length()
-                    + " SITE=" + cachedCookie.contains("SITE_TOTAL_ID")
-                    + " cf=" + cachedCookie.contains("cf_clearance"));
-
+            log("GET code=" + resp.code() + " len=" + html.length()
+                    + " elapsed=" + (System.currentTimeMillis() - start) + "ms url=" + url);
             if (isChallenge(html)) {
-                log("挑战页，刷新 WebView Cookie");
-                cachedCookie = "";
-                cachedCookieAt = 0;
-                if (!ensureCookieByWebView()) return "";
-                resp = OkHttp.newCall(url, getHeaders());
-                if (resp == null) return "";
-                mergeSetCookie(resp);
-                html = resp.body() != null ? resp.body().string() : "";
-                resp.close();
-                if (isChallenge(html)) {
-                    log("重试后仍是挑战页");
-                    return "";
-                }
+                log("GET 疑似挑战页 len=" + html.length() + " head=" + clip(html, 200) + " url=" + url);
             }
             return html;
-        } catch (Exception e) {
-            log("httpGet 异常 " + e.getMessage());
+        } catch (Throwable e) {
+            log("httpGet 异常 " + e.getClass().getSimpleName() + ": " + e.getMessage() + " url=" + url);
             return "";
+        } finally {
+            if (resp != null) {
+                try {
+                    resp.close();
+                } catch (Throwable e) {
+                    log("httpGet 关 resp 异常 " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+            }
         }
     }
 
@@ -493,8 +488,9 @@ public class PPnix extends Spider {
             } catch (Throwable ignored) {
             }
         }
+        // 站点不需要 cookie，init 不再同步 WebView 过盾阻塞（旧实现最长卡 45s）。
+        // Cookie/WebView 工具类保留不动，仅不再被 init/httpGet 调用。
         log("init context=" + (appContext != null));
-        ensureCookieByWebView();
     }
 
     @Override
@@ -515,7 +511,13 @@ public class PPnix extends Spider {
         if (TextUtils.isEmpty(html)) {
             return Result.get().vod(new ArrayList<>()).page(page, page, 0, 0).string();
         }
+        List<Vod> videos = parseList(html);
+        int count = videos.isEmpty() ? page : page + 1;
+        return Result.get().vod(videos).page(page, count, videos.size(), 0).string();
+    }
 
+    /** 分类/搜索共用列表解析（.lists-content ul li）。 */
+    private List<Vod> parseList(String html) {
         Document doc = Jsoup.parse(html);
         Elements items = doc.select(".lists-content ul li");
         List<Vod> videos = new ArrayList<>();
@@ -548,9 +550,7 @@ public class PPnix extends Spider {
             vod.setVodRemarks(remarks);
             videos.add(vod);
         }
-
-        int count = videos.isEmpty() ? page : page + 1;
-        return Result.get().vod(videos).page(page, count, videos.size(), 0).string();
+        return videos;
     }
 
     @Override
@@ -662,7 +662,26 @@ public class PPnix extends Spider {
 
     @Override
     public String searchContent(String key, boolean quick) {
-        return Result.get().vod(new ArrayList<>()).page(1, 1, 0, 0).string();
+        try {
+            String kw = key == null ? "" : key.trim();
+            if (kw.isEmpty()) {
+                return Result.get().vod(new ArrayList<>()).page(1, 1, 0, 0).string();
+            }
+            // /cn/search/{kw}--.html；kw 里连字符换空格再 encode（路径里空格用 %20）
+            String encoded = URLEncoder.encode(kw.replace('-', ' '), "UTF-8").replace("+", "%20");
+            String url = HOST + "/cn/search/" + encoded + "--.html";
+            String html = httpGet(url);
+            if (TextUtils.isEmpty(html)) {
+                log("search 无结果/请求失败 kw=" + kw + " url=" + url);
+                return Result.get().vod(new ArrayList<>()).page(1, 1, 0, 0).string();
+            }
+            List<Vod> videos = parseList(html);
+            log("search kw=" + kw + " 命中=" + videos.size() + " url=" + url);
+            return Result.get().vod(videos).page(1, 1, videos.size(), 0).string();
+        } catch (Throwable e) {
+            log("searchContent 异常 " + e.getClass().getSimpleName() + ": " + e.getMessage() + " key=" + key);
+            return Result.get().vod(new ArrayList<>()).page(1, 1, 0, 0).string();
+        }
     }
 
     @Override

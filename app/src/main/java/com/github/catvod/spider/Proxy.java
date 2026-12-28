@@ -13,13 +13,23 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -33,6 +43,20 @@ public class Proxy {
     private static final ConcurrentHashMap<String, String> titleCache = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> posterCache = new ConcurrentHashMap<>();
     private static final ExecutorService executor = Executors.newCachedThreadPool();
+
+    // ====================== PPnix 分片网关竞速 ======================
+    // 段在 ipfs.ppnix.com/ipfs/{CID}，302 到随机 {1-16}.ppnix.com 再 301 到境外
+    // 公共 IPFS 网关，单网关经常挂死。旧实现每段随机选域名 + 串行候选重试
+    // （单次 30s 超时），撞上挂死网关整段卡 30s。改为：粘性最快网关优先、
+    // 每批 4 路并发竞速首字节、短超时、落选 call 取消并关 resp。
+    private static final int PPNIX_GATEWAYS = 16;
+    private static final int PPNIX_BATCH = 4;
+    private static final long PPNIX_BATCH_DEADLINE_MS = 6000L;
+    private static final long PPNIX_STICKY_TTL_MS = 15 * 60 * 1000L;
+    private static volatile int ppnixStickyGateway = 0;
+    private static volatile long ppnixStickyAt = 0L;
+    private static final ConcurrentHashMap<Integer, Long> ppnixGatewayLatency = new ConcurrentHashMap<>();
+    private static volatile okhttp3.OkHttpClient ppnixSegmentClient;
 
     public static int getPort() {
         return PROXY_PORT;
@@ -314,6 +338,7 @@ public class Proxy {
     private static Object[] handleProxyM3u8(Map<String, String> params) {
         String url = params.get("url");
         if (url == null) return errorResponse(400, "Missing url");
+        long start = System.currentTimeMillis();
         try {
             Map<String, String> headers = new HashMap<>();
             headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
@@ -322,53 +347,150 @@ public class Proxy {
             headers.put("Accept", "*/*");
             String content = OkHttp.string(url, headers);
             if (content == null || content.isEmpty()) {
-                return errorResponse(500, "m3u8 empty");
+                log("❌ [PPnix] proxyM3u8 返回空 url=" + url);
+                SpiderDebug.log("[PPnix] proxyM3u8 empty url=" + url);
+                return errorResponse(502, "m3u8 empty");
+            }
+            // 无效集会 301 回首页 HTML，旧实现不校验直接当 m3u8 返回，播放器无从报错。
+            if (!content.trim().startsWith("#EXTM3U")) {
+                String head = content.trim().replace("\n", " ").replace("\r", " ");
+                if (head.length() > 200) head = head.substring(0, 200);
+                log("❌ [PPnix] proxyM3u8 非 m3u8（疑似无效集跳回首页）url=" + url + " head=" + head);
+                SpiderDebug.log("[PPnix] proxyM3u8 invalid url=" + url + " head=" + head);
+                return errorResponse(502, "invalid m3u8: not #EXTM3U");
             }
             content = proxifySegments(content);
+            // KEY URI 通用改写：只动 #EXT-X-KEY 行里的 URI="..."，不依赖具体写法
+            // （../key、绝对地址、单双引号都覆盖），不误伤 EXT-X-MAP 等其他 URI。
             String localKeyUrl = getUrl() + "?do=ppnixKey";
-            content = content.replace("URI=\"../key\"", "URI=\"" + localKeyUrl + "\"");
-            content = content.replace("URI='../key'", "URI=\"" + localKeyUrl + "\"");
-            content = content.replace("URI=\"https://www.ppnix.com/info/m3u8/key\"", "URI=\"" + localKeyUrl + "\"");
-            content = content.replace("URI='https://www.ppnix.com/info/m3u8/key'", "URI=\"" + localKeyUrl + "\"");
-            log("✅ proxyM3u8 处理完成，分片已指向本地代理，KEY 已指向本地二进制接口");
+            Pattern keyUri = Pattern.compile("URI\\s*=\\s*\"[^\"]*\"|URI\\s*=\\s*'[^']*'");
+            String[] lines = content.split("\n", -1);
+            StringBuilder out = new StringBuilder(content.length());
+            int keyCount = 0;
+            for (int i = 0; i < lines.length; i++) {
+                String line = lines[i];
+                if (line.trim().startsWith("#EXT-X-KEY")) {
+                    Matcher m = keyUri.matcher(line);
+                    if (m.find()) {
+                        line = m.replaceFirst(Matcher.quoteReplacement("URI=\"" + localKeyUrl + "\""));
+                        keyCount++;
+                    } else {
+                        log("⚠️ [PPnix] EXT-X-KEY 行无 URI，未改写: " + line.trim());
+                    }
+                }
+                out.append(line);
+                if (i < lines.length - 1) out.append("\n");
+            }
+            content = out.toString();
+            long elapsed = System.currentTimeMillis() - start;
+            log("✅ [PPnix] proxyM3u8 完成 elapsed=" + elapsed + "ms key改写=" + keyCount + " url=" + url);
+            SpiderDebug.log("[PPnix] proxyM3u8 ok elapsed=" + elapsed + "ms key=" + keyCount);
             byte[] bytes = content.getBytes("UTF-8");
             return new Object[]{200, "application/vnd.apple.mpegurl", new ByteArrayInputStream(bytes)};
-        } catch (Exception e) {
-            log("❌ proxyM3u8 失败: " + e.getMessage());
-            return errorResponse(500, e.getMessage());
+        } catch (Throwable e) {
+            log("❌ [PPnix] proxyM3u8 失败 " + e.getClass().getName() + ": " + e.getMessage() + " url=" + url);
+            SpiderDebug.log("[PPnix] proxyM3u8 failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return errorResponse(500, "proxyM3u8 failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
     }
 
     private static String proxifySegments(String m3u8Content) {
-        if (m3u8Content == null || !m3u8Content.contains("ipfs.ppnix.com")) return m3u8Content;
-        // 段有三种形态都要改写：
-        //   1) https://ipfs.ppnix.com/ipfs/<cid>          (无扩展名，实测主流)
-        //   2) https://ipfs.ppnix.com/.../xxx.ts|.m4s|.mp4|.key
-        // 用"路径段以 / 或行尾结束"来切，cid 段不带 . 后缀也能命中
-        Pattern pattern = Pattern.compile("(https?://ipfs\\.ppnix\\.com/[^\\s'\"\\)]+)");
+        if (m3u8Content == null || !m3u8Content.contains("ppnix.com")) return m3u8Content;
+        // 段形态：https://ipfs.ppnix.com/ipfs/<cid>（无扩展名，实测主流），
+        // 也兼容已带 {n}.ppnix.com 的写法。保留原始 URL 不再随机改域名，
+        // 网关选择统一由 handleProxySegment 竞速决定（粘性最快优先）。
+        Pattern pattern = Pattern.compile("(https?://(?:ipfs|\\d{1,2})\\.ppnix\\.com/[^\\s'\"\\)]+)");
         Matcher matcher = pattern.matcher(m3u8Content);
         StringBuffer out = new StringBuffer();
         int count = 0;
         try {
             while (matcher.find()) {
-                int randomNum = (int) (Math.random() * 16) + 1;
-                // Java8: 用 replaceFirst + Matcher.quoteReplacement 避免 3 参 replace 重载(Java11)
-                String candidateUrl = "https://" + randomNum + ".ppnix.com" +
-                        matcher.group(1).replaceFirst("(?i)^https?://ipfs\\.ppnix\\.com", "");
-                String proxied = getUrl() + "?do=proxySegment&url=" + URLEncoder.encode(candidateUrl, "UTF-8");
+                String proxied = getUrl() + "?do=proxySegment&url=" + URLEncoder.encode(matcher.group(1), "UTF-8");
                 matcher.appendReplacement(out, Matcher.quoteReplacement(proxied));
                 count++;
             }
             matcher.appendTail(out);
-        } catch (Exception e) {
-            log("❌ proxifySegments 失败，回退为原始内容: " + e.getMessage());
+        } catch (Throwable e) {
+            log("❌ [PPnix] proxifySegments 失败 " + e.getClass().getSimpleName() + ": " + e.getMessage() + "，回退为原始内容");
+            SpiderDebug.log("[PPnix] proxifySegments failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
             return m3u8Content;
         }
-        log("✅ proxifySegments 改写段数: " + count);
+        log("✅ [PPnix] proxifySegments 改写段数: " + count);
         return out.toString();
     }
 
-    // ====================== 分片代理 ======================
+    // ====================== 分片代理（网关竞速） ======================
+    private static class SegResult {
+        final int gateway;
+        final okhttp3.Call call;
+        final okhttp3.Response resp;
+        final InputStream in;
+        final byte[] first;
+        final int firstLen;
+        final long elapsed;
+
+        SegResult(int gateway, okhttp3.Call call, okhttp3.Response resp,
+                  InputStream in, byte[] first, int firstLen, long elapsed) {
+            this.gateway = gateway;
+            this.call = call;
+            this.resp = resp;
+            this.in = in;
+            this.first = first;
+            this.firstLen = firstLen;
+            this.elapsed = elapsed;
+        }
+    }
+
+    /**
+     * 分片专用短超时客户端（写法同 YspHttp，Android 6 已验证）：
+     * 连接 4s、读 15s（流式读的无数据间隔，慢但持续出数据的网关不会被误杀；
+     * 首字节迟迟不来的由批次竞速 deadline 淘汰）。只用 Builder 公开方法，
+     * 不 implements OkHttp 接口，避免 jar 编译版与壳子运行时版本不一致时崩。
+     */
+    private static okhttp3.OkHttpClient ppnixSegmentClient() {
+        okhttp3.OkHttpClient client = ppnixSegmentClient;
+        if (client != null) return client;
+        synchronized (Proxy.class) {
+            if (ppnixSegmentClient == null) {
+                okhttp3.Dispatcher dispatcher = new okhttp3.Dispatcher();
+                dispatcher.setMaxRequests(32);
+                dispatcher.setMaxRequestsPerHost(8);
+                ppnixSegmentClient = new okhttp3.OkHttpClient.Builder()
+                        .dispatcher(dispatcher)
+                        .connectionPool(new okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
+                        .connectTimeout(4, TimeUnit.SECONDS)
+                        .readTimeout(15, TimeUnit.SECONDS)
+                        .writeTimeout(4, TimeUnit.SECONDS)
+                        .followRedirects(true)
+                        .followSslRedirects(true)
+                        .build();
+            }
+            return ppnixSegmentClient;
+        }
+    }
+
+    /** 网关排序：粘性最快（15 分钟内胜出过）第一，其余按已知首字节耗时升序，未知随机。 */
+    private static List<Integer> orderedGateways() {
+        List<Integer> known = new ArrayList<>();
+        List<Integer> unknown = new ArrayList<>();
+        for (int i = 1; i <= PPNIX_GATEWAYS; i++) {
+            if (ppnixGatewayLatency.containsKey(i)) known.add(i);
+            else unknown.add(i);
+        }
+        Collections.sort(known, (a, b) -> Long.compare(
+                ppnixGatewayLatency.get(a), ppnixGatewayLatency.get(b)));
+        Collections.shuffle(unknown);
+        List<Integer> order = new ArrayList<>();
+        int sticky = ppnixStickyGateway;
+        if (sticky >= 1 && sticky <= PPNIX_GATEWAYS
+                && System.currentTimeMillis() - ppnixStickyAt < PPNIX_STICKY_TTL_MS) {
+            order.add(sticky);
+        }
+        for (int gw : known) if (!order.contains(gw)) order.add(gw);
+        for (int gw : unknown) if (!order.contains(gw)) order.add(gw);
+        return order;
+    }
+
     private static Object[] handleProxySegment(Map<String, String> params) {
         String url = params.get("url");
         if (url == null) return errorResponse(400, "Missing url");
@@ -377,45 +499,199 @@ public class Proxy {
         headers.put("Referer", "https://www.ppnix.com/");
         headers.put("Origin", "https://www.ppnix.com");
         headers.put("Accept", "*/*");
-        for (String candidate : buildSegmentCandidates(url)) {
+        // 任意 *.ppnix.com 下的 /ipfs/<cid>（cid 无扩展名）或 .ts/.m4s 段
+        Matcher hostMatcher = Pattern.compile("(https?://)[\\w.-]+\\.ppnix\\.com(/.*)").matcher(url);
+        if (!hostMatcher.matches()) {
+            // 非 PPnix 段：保持旧单发直取，失败关 resp
             try {
-                okhttp3.Response resp = OkHttp.newCall(candidate, headers);
-                if (resp == null || resp.body() == null) continue;
-                if (!resp.isSuccessful()) {
-                    log("⚠️ 分片候选失败 (状态码 " + resp.code() + "): " + candidate);
-                    continue;
+                okhttp3.Response resp = OkHttp.newCall(url, headers);
+                if (resp == null || resp.body() == null) {
+                    if (resp != null) resp.close();
+                    log("❌ [PPnix] 非 ppnix 分片无 body: " + url);
+                    return errorResponse(502, "segment empty");
                 }
-                String contentType = resp.header("Content-Type", "video/mp2t");
-                log("✅ 分片命中: " + candidate);
-                return new Object[]{200, contentType, resp.body().byteStream()};
-            } catch (Exception e) {
-                log("⚠️ 分片候选异常，换下一个域名重试: " + candidate + " → " + e.getMessage());
+                if (!resp.isSuccessful()) {
+                    log("❌ [PPnix] 非 ppnix 分片失败 code=" + resp.code() + " url=" + url);
+                    resp.close();
+                    return errorResponse(502, "segment http " + resp.code());
+                }
+                return new Object[]{200, "video/mp2t", resp.body().byteStream()};
+            } catch (Throwable e) {
+                log("❌ [PPnix] 非 ppnix 分片异常 " + e.getClass().getSimpleName() + ": " + e.getMessage() + " url=" + url);
+                SpiderDebug.log("[PPnix] segment direct failed " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                return errorResponse(502, "segment failed: " + e.getClass().getSimpleName());
             }
         }
-        log("❌ 分片所有候选域名均失败: " + url);
-        return errorResponse(502, "all segment candidates failed");
+        String path = hostMatcher.group(2);
+        List<Integer> order = orderedGateways();
+        long start = System.currentTimeMillis();
+        int batchIndex = 0;
+        for (int from = 0; from < order.size(); from += PPNIX_BATCH) {
+            batchIndex++;
+            List<Integer> batch = order.subList(from, Math.min(from + PPNIX_BATCH, order.size()));
+            SegResult winner = raceSegmentBatch(batch, path, headers, batchIndex);
+            if (winner != null) {
+                ppnixStickyGateway = winner.gateway;
+                ppnixStickyAt = System.currentTimeMillis();
+                Long old = ppnixGatewayLatency.get(winner.gateway);
+                ppnixGatewayLatency.put(winner.gateway,
+                        old == null ? winner.elapsed : (old * 2 + winner.elapsed) / 3);
+                long total = System.currentTimeMillis() - start;
+                log("✅ [PPnix] 分片命中 gw=" + winner.gateway + ".ppnix.com batch=" + batchIndex
+                        + " 首字节=" + winner.elapsed + "ms 总耗时=" + total + "ms path=" + path);
+                SpiderDebug.log("[PPnix] segment gw=" + winner.gateway
+                        + " batch=" + batchIndex + " firstByte=" + winner.elapsed + "ms total=" + total + "ms");
+                InputStream stream = new SequenceInputStream(
+                        new ByteArrayInputStream(winner.first, 0, winner.firstLen), winner.in);
+                return new Object[]{200, "video/mp2t", stream};
+            }
+            log("⚠️ [PPnix] 分片批次 " + batchIndex + " 全败 gateways=" + batch
+                    + " 已耗时=" + (System.currentTimeMillis() - start) + "ms path=" + path);
+        }
+        long total = System.currentTimeMillis() - start;
+        log("❌ [PPnix] 分片所有网关均失败 total=" + total + "ms url=" + url);
+        SpiderDebug.log("[PPnix] segment all gateways failed total=" + total + "ms path=" + path);
+        return errorResponse(502, "all segment gateways failed");
     }
 
-    private static java.util.List<String> buildSegmentCandidates(String originalUrl) {
-        java.util.List<String> candidates = new java.util.ArrayList<>();
-        candidates.add(originalUrl);
-        // 匹配任意 *.ppnix.com 下的 /ipfs/<cid> 或 .ts/.m4s 段（cid 无扩展名）
-        Pattern hostPattern = Pattern.compile("(https?://)[\\w.-]+\\.ppnix\\.com(/.*)");
-        Matcher m = hostPattern.matcher(originalUrl);
-        if (!m.matches()) {
-            return candidates;
+    /**
+     * 一批网关并发竞速：首个拿到首字节的胜出，其余 call 取消；
+     * 已返回但落选的结果在后台 drain 关闭 resp，不漏连接。
+     */
+    private static SegResult raceSegmentBatch(List<Integer> batch, String path,
+                                              Map<String, String> headers, int batchIndex) {
+        ExecutorCompletionService<SegResult> completion = new ExecutorCompletionService<>(executor);
+        List<Future<SegResult>> futures = new ArrayList<>();
+        ConcurrentLinkedQueue<okhttp3.Call> calls = new ConcurrentLinkedQueue<>();
+        AtomicBoolean claimed = new AtomicBoolean(false);
+        for (final int gw : batch) {
+            futures.add(completion.submit(() -> fetchSegment(gw, path, headers, calls, claimed)));
         }
-        String scheme = m.group(1);
-        String path = m.group(2);
-        java.util.List<Integer> nums = new java.util.ArrayList<>();
-        for (int i = 1; i <= 16; i++) nums.add(i);
-        java.util.Collections.shuffle(nums);
-        for (int n : nums) {
-            String candidate = scheme + n + ".ppnix.com" + path;
-            if (!candidate.equals(originalUrl)) candidates.add(candidate);
+        long deadline = System.currentTimeMillis() + PPNIX_BATCH_DEADLINE_MS;
+        SegResult winner = null;
+        int finished = 0;
+        while (finished < futures.size()) {
+            long remain = deadline - System.currentTimeMillis();
+            if (remain <= 0) break;
+            Future<SegResult> done;
+            try {
+                done = completion.poll(remain, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                log("⚠️ [PPnix] 分片竞速被中断 batch=" + batchIndex);
+                break;
+            }
+            if (done == null) break;
+            finished++;
+            try {
+                SegResult result = done.get();
+                if (result != null) {
+                    winner = result;
+                    break;
+                }
+            } catch (Throwable e) {
+                log("⚠️ [PPnix] 分片竞速任务异常 batch=" + batchIndex + " "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
         }
-        candidates.add(scheme + "ipfs.ppnix.com" + path);
-        return candidates;
+        if (winner != null) claimed.set(true);
+        for (okhttp3.Call call : calls) {
+            if (winner == null || call != winner.call) {
+                try {
+                    call.cancel();
+                } catch (Throwable e) {
+                    log("⚠️ [PPnix] 分片 call.cancel 异常 " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+            }
+        }
+        // 后台回收落选结果：已完成但没被取走的关 resp；被取消的任务在
+        // fetchSegment 内自行关 resp 后返回 null，这里只兜底等待回收。
+        final SegResult keep = winner;
+        executor.submit(() -> {
+            long drainDeadline = System.currentTimeMillis() + 20000L;
+            for (Future<SegResult> future : futures) {
+                try {
+                    long remain = drainDeadline - System.currentTimeMillis();
+                    if (remain <= 0) break;
+                    SegResult result = future.get(remain, TimeUnit.MILLISECONDS);
+                    if (result != null && result != keep) {
+                        log("ℹ️ [PPnix] 分片竞速落选关闭 gw=" + result.gateway
+                                + " 首字节=" + result.elapsed + "ms");
+                        result.resp.close();
+                    }
+                } catch (Throwable e) {
+                    log("⚠️ [PPnix] 分片竞速回收异常 " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                }
+            }
+        });
+        return winner;
+    }
+
+    /** 单网关取段：成功标准是拿到首字节（只回响应头就挂死的网关不算胜出）。 */
+    private static SegResult fetchSegment(int gateway, String path, Map<String, String> headers,
+                                          ConcurrentLinkedQueue<okhttp3.Call> calls,
+                                          AtomicBoolean claimed) {
+        long start = System.currentTimeMillis();
+        String candidate = "https://" + gateway + ".ppnix.com" + path;
+        okhttp3.Response resp = null;
+        try {
+            okhttp3.Request request = new okhttp3.Request.Builder()
+                    .url(candidate)
+                    .headers(okhttp3.Headers.of(headers))
+                    .build();
+            okhttp3.Call call = ppnixSegmentClient().newCall(request);
+            calls.add(call);
+            if (claimed.get()) {
+                call.cancel();
+                return null;
+            }
+            resp = call.execute();
+            long elapsed = System.currentTimeMillis() - start;
+            if (resp == null || resp.body() == null) {
+                log("⚠️ [PPnix] 分片 gw=" + gateway + " 无 body elapsed=" + elapsed + "ms");
+                if (resp != null) resp.close();
+                return null;
+            }
+            if (!resp.isSuccessful()) {
+                log("⚠️ [PPnix] 分片 gw=" + gateway + " code=" + resp.code() + " elapsed=" + elapsed + "ms");
+                resp.close();
+                return null;
+            }
+            String contentType = resp.header("Content-Type", "");
+            if (contentType != null && contentType.toLowerCase().contains("text/html")) {
+                log("⚠️ [PPnix] 分片 gw=" + gateway + " 返回 HTML 非段数据 elapsed=" + elapsed + "ms");
+                resp.close();
+                return null;
+            }
+            InputStream in = resp.body().byteStream();
+            byte[] first = new byte[65536];
+            int firstLen = in.read(first);
+            elapsed = System.currentTimeMillis() - start;
+            if (firstLen <= 0) {
+                log("⚠️ [PPnix] 分片 gw=" + gateway + " 首字节为空 elapsed=" + elapsed + "ms");
+                resp.close();
+                return null;
+            }
+            if (claimed.get()) {
+                resp.close();
+                return null;
+            }
+            return new SegResult(gateway, call, resp, in, first, firstLen, elapsed);
+        } catch (Throwable e) {
+            long elapsed = System.currentTimeMillis() - start;
+            log("⚠️ [PPnix] 分片 gw=" + gateway + " 失败 elapsed=" + elapsed + "ms "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage()
+                    + (claimed.get() ? " (竞速落选取消)" : ""));
+            if (resp != null) {
+                try {
+                    resp.close();
+                } catch (Throwable closeError) {
+                    log("⚠️ [PPnix] 分片 gw=" + gateway + " 关 resp 异常 "
+                            + closeError.getClass().getSimpleName() + ": " + closeError.getMessage());
+                }
+            }
+            return null;
+        }
     }
 
     // ====================== PPnix AES Key ======================
