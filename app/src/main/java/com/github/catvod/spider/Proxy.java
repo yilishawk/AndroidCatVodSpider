@@ -108,7 +108,7 @@ public class Proxy {
         if ("proxyM3u8".equals(action)) return handleProxyM3u8(params);
         if ("proxySegment".equals(action)) return handleProxySegment(params);
         if ("ppnixKey".equals(action)) return handlePpnixKey(params);
-        if ("danmu".equals(action)) return handleDanmu(params);
+        if ("danmu".equals(action)) return DanmuProxy.proxy(params);
         if ("proxy".equals(action)) return handleCommonProxy(params);
         if ("iptvzb".equals(action)) return handleIptvZb(params);
         if ("iptv361".equals(action)) return handleIptv361(params);
