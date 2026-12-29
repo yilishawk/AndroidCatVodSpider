@@ -41,7 +41,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class RuYiWsyzy extends Spider {
 
-    private static final String MAIN_API = "https://cj.rycjapi.com/api.php/provide/vod/from/rym3u8";
+    private static final String MAIN_API = "https://cj.rytvapi.com/api.php/provide/vod/from/rym3u8";
     // ---- 详情二次刷新补线路（b6 壳子协议，只在本类实现，不动 Wsyzy.java）----
     // 壳子支持时：详情只带主线路先返回，vod 对象带 "b6_progressive":"<token>"，
     // 副源后台并行收集，壳子轮询 progressiveLines(token) 取增量组：
