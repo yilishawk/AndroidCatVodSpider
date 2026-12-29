@@ -425,7 +425,7 @@ public class Wsyzy extends Spider {
         try {
             String wd = URLEncoder.encode(title, "UTF-8");
             String target = normalize(title);
-            String wantType = DoubanWsyzy.classifyType(typeName);
+            String wantType = classifyType(typeName);
 
             if (src.mode == SearchMode.SUGGEST) {
                 String suggestUrl = src.baseUrl + "/index.php/ajax/suggest.html?mid=1&wd=" + wd;
@@ -506,7 +506,7 @@ public class Wsyzy extends Spider {
 
     private static boolean typeOk(JSONObject vod, String wantType) {
         if (wantType == null || wantType.isEmpty()) return true;
-        String cand = DoubanWsyzy.classifyType(vod.optString("type_name"));
+        String cand = classifyType(vod.optString("type_name"));
         return cand.isEmpty() || cand.equals(wantType);
     }
 
@@ -532,5 +532,14 @@ public class Wsyzy extends Spider {
         List<String> urlOut = new ArrayList<>();
         splitPlay(vod.optString("vod_play_from"), vod.optString("vod_play_url"), fromOut, urlOut, label);
         for (int k = 0; k < fromOut.size(); k++) out.add(new String[]{fromOut.get(k), urlOut.get(k)});
+    }
+
+    // 资源站 type_name -> movie/tv；判不准返回空（不排除）。原在 DoubanWsyzy，删该类后移入本类，行为不变。
+    static String classifyType(String typeName) {
+        if (typeName == null || typeName.isEmpty()) return "";
+        if (typeName.contains("电影") || typeName.endsWith("片")) return "movie";
+        if (typeName.contains("剧") || typeName.contains("综艺") || typeName.contains("动漫")
+                || typeName.contains("动画") || typeName.contains("纪录") || typeName.contains("记录")) return "tv";
+        return "";
     }
 }

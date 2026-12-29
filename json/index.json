@@ -83,12 +83,12 @@
       "filterable": 1
     },
     {
-      "key": "DoubanWsyzy",
-      "name": "豆瓣推荐",
+      "key": "RuYiWsyzy",
+      "name": "如意优选",
       "type": 3,
-      "api": "csp_DoubanWsyzy",
+      "api": "csp_RuYiWsyzy",
       "searchable": 1,
-      "filterable": 1,
+      "filterable": 0,
       "ext": "{\"sources\":[]}"
     },
     {
