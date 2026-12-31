@@ -26,7 +26,7 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 一起刷 yqs（ellq.glasneh.com）—— 独立 CatVod/TVBox 蜘蛛
+ * 一起刷 yqs（yqsb.ejjjaakq.com 等）—— 独立 CatVod/TVBox 蜘蛛
  * -------------------------------------------------------------------------
  * 不依赖 App、不依赖本地代理，Java 侧自带请求签名与响应 AES 解密。
  *
@@ -53,7 +53,14 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public class Yqs extends Spider {
 
-    private static final String BASE = "https://ellq.glasneh.com";
+    /** API 域名池：ellq.glasneh.com 于 2026-12-31 失效，引导域名为当前可用节点 */
+    private static final String[] BASES = {
+            "https://yqsb.ejjjaakq.com",
+            "https://apif.ttassfgz.com",
+            "https://ansj.ejjjaakq.com",
+            "https://ellq.glasneh.com",
+    };
+    private static volatile int baseIndex = 0;
     private static final String UA = "okhttp/4.12.0";
     private static final String SALT = "kandianying123";
     private static final String DEVICE_UUID = "2a7bbb00354e2dea";
@@ -116,7 +123,7 @@ public class Yqs extends Spider {
         return s;
     }
 
-    /** 统一 POST：注入公共参数与签名，解密响应体 */
+    /** 统一 POST：注入公共参数与签名，解密响应体；域名失效时依次切换 */
     private static JSONObject post(String path, JSONObject extra) {
         try {
             String rid = UUID.randomUUID().toString();
@@ -137,14 +144,31 @@ public class Yqs extends Spider {
             Map<String, String> h = new HashMap<>();
             h.put("Content-Type", "application/json; charset=UTF-8");
             h.put("User-Agent", UA);
-            OkResult r = OkHttp.post(BASE + "/" + path, body.toString(), h);
-            String enc = r == null ? null : r.getBody();
-            if (TextUtils.isEmpty(enc)) return null;
-            return new JSONObject(decrypt(enc));
+            String payload = body.toString();
+            int start = baseIndex % BASES.length;
+            for (int i = 0; i < BASES.length; i++) {
+                int idx = (start + i) % BASES.length;
+                try {
+                    OkResult r = OkHttp.post(BASES[idx] + "/" + path, payload, h);
+                    String enc = r == null ? null : r.getBody();
+                    if (TextUtils.isEmpty(enc)) continue;
+                    JSONObject resp = new JSONObject(decrypt(enc));
+                    if (resp.optInt("code", -1) == 200) {
+                        if (idx != baseIndex) {
+                            baseIndex = idx;
+                            log("切换 API 域名 -> " + BASES[idx]);
+                        }
+                        return resp;
+                    }
+                } catch (Exception e) {
+                    log("POST " + BASES[idx] + "/" + path + " 异常 " + e.getMessage());
+                }
+            }
+            log("POST " + path + " 全部域名失败");
         } catch (Exception e) {
             log("POST " + path + " 异常 " + e.getMessage());
-            return null;
         }
+        return null;
     }
 
     private static JSONObject data(JSONObject resp) {
