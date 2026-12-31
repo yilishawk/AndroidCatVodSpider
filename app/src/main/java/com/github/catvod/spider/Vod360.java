@@ -31,7 +31,7 @@ import java.util.Map;
  *     api.web.360kan.com/v1/detail       详情      cat/id[/site]
  *     api.so.360kan.com/index            搜索      kw/pageno（返回可能包 __jp(...)，需剥壳）
  *
- * 二、详情分三种形态（按 catid 分流，不能混着读）
+ * 二、详情分三种形态（按  catid 分流，不能混着读）
  *     catid=1 电影   → playlinksdetail[site].default_url      一条正片
  *     catid=3 综艺   → defaultepisode[]（每集自带 url + name + pubdate）
  *     其它（2/4）    → playlink_sites[]，再逐站点请求 detail?site=xxx
