@@ -479,7 +479,8 @@ public class GuaZi extends Spider {
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject it = arr.optJSONObject(i);
-                    if (it == null || isAdult(it)) continue;
+                    // 搜索出口过滤：标题必须原样包含搜索词（字面严格；融合委托搜索同样适用）
+                    if (it == null || isAdult(it) || key == null || !it.optString("vod_name").contains(key)) continue;
                     vods.add(toVod(it));
                 }
             }

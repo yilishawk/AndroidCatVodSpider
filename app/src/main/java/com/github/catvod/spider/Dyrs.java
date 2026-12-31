@@ -541,6 +541,8 @@ public class Dyrs extends Spider {
             for (Element item : grid.select("div.group.relative")) {
                 Element a = item.selectFirst("a[title]");
                 if (a == null) continue;
+                // 搜索出口过滤：标题必须原样包含搜索词（字面严格）
+                if (key == null || !a.attr("title").contains(key)) continue;
                 Element img = item.selectFirst("img");
                 String pic = img != null
                         ? (img.hasAttr("data-src") ? img.attr("data-src") : img.attr("src"))

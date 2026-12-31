@@ -84,6 +84,7 @@ import java.util.concurrent.TimeUnit;
 public class Souju extends Spider {
 
     private String host = "https://souju2.ai";
+    private int lastSearchRawSize; // 搜索过滤前原始条数，分页判断用
     private Context context; // init 传入, WebView 自动拿 session 用
 
     // 签名常量 (已实测 2026-09-25)
@@ -262,12 +263,18 @@ public class Souju extends Spider {
 
     /** 从 cards[] 里挑一个片名/海报字段 (字段名以实测 cards[0] 为准, 这里是通用兜底: 取 title/name + poster/image/pic) */
     private List<Vod> parseCards(JSONObject json) {
+        return parseCards(json, null);
+    }
+
+    // key 非 null 时为搜索出口过滤：标题必须原样包含搜索词（字面严格）
+    private List<Vod> parseCards(JSONObject json, String key) {
         List<Vod> list = new ArrayList<>();
         if (json == null) return list;
         try {
             // 实测顶层: {object, request, cards[], source_statuses, pagination, generated_at}
             if (!json.has("cards")) return list;
             JSONArray arr = json.getJSONArray("cards");
+            if (key != null) lastSearchRawSize = arr.length();
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject c = arr.getJSONObject(i);
                 String name  = firstNonEmpty(c, "title", "normalized_title", "name", "show_name", "label");
@@ -275,6 +282,7 @@ public class Souju extends Spider {
                 String pic   = firstNonEmpty(c, "poster_url", "poster", "image", "pic", "cover", "media_url", "backdrop_url", "carousel_url");
                 String id    = firstNonEmpty(c, "id", "vod_id", "uid", "card_id", "source_id");
                 if (TextUtils.isEmpty(name)) continue;
+                if (key != null && !name.contains(key)) continue;
                 if (TextUtils.isEmpty(id)) id = name + "_" + i;
 
                 Vod vod = new Vod();
@@ -579,6 +587,7 @@ public class Souju extends Spider {
      *   多页翻页机制 (游标) 未探明, 暂按"每页带 thread_id + page"实现, 真机确认游标后再优化.
      */
     private List<Vod> browseByThread(String key, int page) {
+        lastSearchRawSize = 0;
         String tid = openSearchThread(key);
         if (TextUtils.isEmpty(tid)) return new ArrayList<>();
         String qEnc;
@@ -592,7 +601,7 @@ public class Souju extends Spider {
         String json = getSigned("/v1/browse/catalog" + query);
         if (TextUtils.isEmpty(json)) return new ArrayList<>();
         try {
-            return parseCards(new JSONObject(json));
+            return parseCards(new JSONObject(json), key);
         } catch (Exception e) {
             return new ArrayList<>();
         }
@@ -731,7 +740,7 @@ public class Souju extends Spider {
         if (TextUtils.isEmpty(key)) return Result.get().vod(new ArrayList<>()).page(1, 1, 0, 0).string();
         List<Vod> vods = browseByThread(key, 1);
         int total = 0; // 搜索响应 continuation 未暴露总页数, 保持 0 -> 调用方按 hasNext 判断
-        int next = vods.isEmpty() ? 1 : 2;
+        int next = lastSearchRawSize == 0 ? 1 : 2; // 分页按过滤前原始条数
         return Result.get().vod(vods).page(1, next, vods.size(), total).string();
     }
 
@@ -743,7 +752,7 @@ public class Souju extends Spider {
         int page = TextUtils.isEmpty(pg) ? 1 : Integer.parseInt(pg);
         List<Vod> vods = browseByThread(key, page);
         int total = 0;
-        int next = vods.isEmpty() ? page : page + 1;
+        int next = lastSearchRawSize == 0 ? page : page + 1; // 分页按过滤前原始条数
         return Result.get().vod(vods).page(page, next, vods.size(), total).string();
     }
 

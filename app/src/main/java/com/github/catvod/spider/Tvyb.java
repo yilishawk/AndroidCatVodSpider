@@ -183,11 +183,17 @@ public class Tvyb extends Spider {
     }
 
     private List<Vod> toVods(JSONArray arr) {
+        return toVods(arr, null);
+    }
+
+    // key 非 null 时为搜索出口过滤：标题必须原样包含搜索词（字面严格，不做规范化）
+    private List<Vod> toVods(JSONArray arr, String key) {
         List<Vod> list = new ArrayList<>();
         if (arr == null) return list;
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
+            if (key != null && !o.optString("vod_name").contains(key)) continue;
             Vod v = new Vod();
             v.setVodId(o.optString("vod_id"));
             v.setVodName(o.optString("vod_name"));
@@ -397,8 +403,9 @@ public class Tvyb extends Spider {
         }
         JSONObject d = api("searchList", map("keywords", key, "pg", String.valueOf(page)));
         JSONArray arr = d.optJSONArray("search_list");
-        List<Vod> vods = toVods(arr);
-        boolean more = vods.size() >= 20;
+        List<Vod> vods = toVods(arr, key);
+        // 分页按过滤前原始条数判断，避免整页被过滤后误判无下一页
+        boolean more = arr != null && arr.length() >= 20;
         logger("searchContent key=" + key + " pg=" + page + " → " + vods.size() + " 条");
         return Result.get().vod(vods).page(page, more ? page + 1 : page, 20, 20).string();
     }

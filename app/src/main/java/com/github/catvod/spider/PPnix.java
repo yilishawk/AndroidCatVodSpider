@@ -601,6 +601,11 @@ public class PPnix extends Spider {
 
     /** 分类/搜索共用列表解析（.lists-content ul li）。 */
     private List<Vod> parseList(String html) {
+        return parseList(html, null);
+    }
+
+    // key 非 null 时为搜索出口过滤：标题必须原样包含搜索词（字面严格）
+    private List<Vod> parseList(String html, String key) {
         Document doc = Jsoup.parse(html);
         Elements items = doc.select(".lists-content ul li");
         List<Vod> videos = new ArrayList<>();
@@ -625,6 +630,7 @@ public class PPnix extends Spider {
             Element titleA = li.selectFirst("h2 a");
             String name = titleA != null ? titleA.text().trim() : "";
             if (TextUtils.isEmpty(name)) continue;
+            if (key != null && !name.contains(key)) continue;
 
             Vod vod = new Vod();
             vod.setVodId(detailHref);
@@ -758,7 +764,7 @@ public class PPnix extends Spider {
                 log("search 无结果/请求失败 kw=" + kw + " url=" + url);
                 return Result.get().vod(new ArrayList<>()).page(1, 1, 0, 0).string();
             }
-            List<Vod> videos = parseList(html);
+            List<Vod> videos = parseList(html, kw);
             log("search kw=" + kw + " 命中=" + videos.size() + " url=" + url);
             return Result.get().vod(videos).page(1, 1, videos.size(), 0).string();
         } catch (Throwable e) {

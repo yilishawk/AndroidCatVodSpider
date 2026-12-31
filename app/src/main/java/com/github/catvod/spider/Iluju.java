@@ -406,13 +406,14 @@ public class Iluju extends Spider {
     @Override
     public String searchContent(String key, boolean quick, String pg) throws Exception {
         JSONObject j = getJson("/api/search?lang=zh&q=" + enc(key), null);
+        // 搜索出口过滤：标题必须原样包含搜索词（字面严格）
         List<Vod> vods = new ArrayList<>();
         if (j != null) {
             JSONArray arr = j.optJSONArray("items");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
-                    if (o == null || adult(hans(o, "title"))) continue;
+                    if (o == null || adult(hans(o, "title")) || key == null || !hans(o, "title").contains(key)) continue;
                     vods.add(item(o));
                 }
             }

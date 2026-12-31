@@ -561,6 +561,8 @@ public class JianPian extends Spider {
                 if (o == null) continue;
                 if (isAdult(o.optJSONArray("types"))) continue;
                 if (isAdultTitle(o.optString("title"))) continue;
+                // 搜索出口过滤：标题必须原样包含搜索词（字面严格）；分页已按 lastRawSize 原始条数判断
+                if (key == null || !o.optString("title").contains(key)) continue;
                 int id = o.optInt("id");
                 if (id <= 0) continue;
                 String top = "";
