@@ -43,7 +43,9 @@ import java.util.Map;
  *     （优酷/爱奇艺/腾讯/芒果/乐视），不提供 m3u8 直链——已在线逐个源实测确认，
  *     playlinksdetail[site].default_url / allepidetail[site][].url 全是第三方播放页，
  *     无一是 .m3u8/.mp4。
- *     所以 playerContent 一律返回 parse:1，把该播放页 URL 连同 Referer 交给
+ *     所以 playerContent 优先调用 AiboxCrypto.resolve() 走 aibox 实时签名解析
+ *     （每次现生成 ECDH P-256 密钥对拿当次有效签名的 m3u8 直链，parse:0）；
+ *     解析失败（如搜狐）则回退 parse:1，把播放页 URL 连同 Referer 交给
  *     客户端自己的解析器（TVBox 等客户端普遍内置优酷/爱奇艺/腾讯解析）。
  *     —— 曾经尝试改用 dmku.byteamone.cn/VIDEOINFO.php 自建解析，后证实那是
  *        「公共弹幕库」的弹幕元数据接口（引擎 funcGP 里 config.api = cg.dmku），
@@ -716,6 +718,22 @@ public class Vod360 extends Spider {
     public String playerContent(String flag, String id, List<String> vipFlags) throws Exception {
         String raw = id == null ? "" : id.trim();
         JSONObject o = new JSONObject();
+
+        // 优先走 aibox 实时签名解析：每次调用现生成 ECDH P-256 密钥对，
+        // 拉取当次有效签名的 m3u8 直链（腾讯/爱奇艺/优酷/芒果/乐视/B站实测可用）。
+        // 失败则落到下面的 parse:1，交客户端自有解析器，不影响原有播放路径。
+        String direct = AiboxCrypto.resolve(raw);
+        if (!direct.isEmpty()) {
+            JSONObject h = new JSONObject();
+            h.put("user-agent", UA);
+            o.put("parse", 0);
+            o.put("playUrl", direct);
+            o.put("url", direct);
+            o.put("header", h.toString());
+            o.put("danmaku", "https://yilishawk.de5.net/danmu?url=" + enc(raw));
+            SpiderDebug.log("[360] play aibox 实时直链 " + direct);
+            return o.toString();
+        }
 
         // 360kan 官方 API 只给第三方播放页 URL（优酷/爱奇艺/腾讯/芒果/乐视），
         // 不出 m3u8 直链；直链解析交给客户端解析器，这里只负责把 URL 和
