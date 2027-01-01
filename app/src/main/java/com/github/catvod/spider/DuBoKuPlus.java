@@ -329,7 +329,7 @@ return null;
 /** 信任搜索源（Sini）：站内标题为英文/印尼语，片名打分会误杀，故跳过片名比对，
  * 按搜索相关性顺序取前 5 候选详情复核：展示与详情年份都有且不一致才拒绝该候选；
  * 任一年份缺失无法复核时信任搜索结果接受（日志标注 unverified）。 */
-private List<String[]> matchTrustSearch(Source src, String title, String year, JSONArray list) {
+private List<String[]> matchTrustSearch(Source src, String title, String year, JSONArray list) throws Exception {
 List<String[]> lines = trustCandidates(src, title, year, list);
 if (lines != null) return lines;
 // 中文名在 Sini 索引里没命中（或年份全不符）时兜底：TMDB 换英文名再搜一次，
@@ -344,7 +344,7 @@ if (enList != null && enList.length() > 0) return trustCandidates(src, title, ye
 return null;
 }
 
-private List<String[]> trustCandidates(Source src, String title, String year, JSONArray list) {
+private List<String[]> trustCandidates(Source src, String title, String year, JSONArray list) throws Exception {
 for (int i = 0; i < Math.min(5, list.length()); i++) {
 JSONObject cand = list.optJSONObject(i);
 if (cand == null) continue;
