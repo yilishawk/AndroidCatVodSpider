@@ -22,7 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
-* 独播优选：DuBoKu 展示（home/分类/搜索）+ 自身线路，另补 Czzyv / GuaZi / JP 三源线路。
+* 独播优选：DuBoKu 展示（home/分类/搜索）+ 自身线路，另补 Czzyv / GuaZi / JP / Sini 四源线路。
 * 独立新类，原 DuBoKu/Czzyv/GuaZi/JP 文件不动。
 *
 * 详情：先取 DuBoKu 详情（片名+年份+元数据+自身线路，线路名固定「独播库」可排序）。
@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicLong;
 * 排了线路时排第一的源（含独播库）搜索先行做主源，其余后台补，壳子轮询
 * progressiveLines(token) 取增量组（与 DoubanWsyzy 同协议）；
 * 主源没匹配自动退下一家；壳子不支持渐进时同步等齐（截止 SYNC_DEADLINE_MS）一次性返回。
-* 播放：集 id 带源前缀（DB|/CZ|/GZ|/JP|），playerContent 按前缀委托对应源（含其解析）。
+* 播放：集 id 带源前缀（DB|/CZ|/GZ|/JP|/SN|），playerContent 按前缀委托对应源（含其解析）。
 */
 public class DuBoKuPlus extends Spider {
 
@@ -38,6 +38,7 @@ private final DuBoKu display = new DuBoKu();
 private final Czzyv czzyv = new Czzyv();
 private final GuaZi guazi = new GuaZi();
 private final JP jp = new JP();
+private final Sini sini = new Sini();
 
 private static final long PROGRESSIVE_DEADLINE_MS = 30000;
 private static final long PROGRESSIVE_KEEP_MS = 120000;
@@ -51,8 +52,12 @@ private static class Source {
 final String key; // 集 id 前缀
 final String label; // 线路名（与源详情 vod_play_from 一致）
 final Spider spider;
+final boolean trustSearch; // 标题语言与展示名不一致的源（Sini 英文标题）：信任搜索结果，只用年份复核
 Source(String key, String label, Spider spider) {
-this.key = key; this.label = label; this.spider = spider;
+this(key, label, spider, false);
+}
+Source(String key, String label, Spider spider, boolean trustSearch) {
+this.key = key; this.label = label; this.spider = spider; this.trustSearch = trustSearch;
 }
 }
 
@@ -62,7 +67,8 @@ return Arrays.asList(
 new Source("DB", "独播库", display),
 new Source("CZ", "橙子影视", czzyv),
 new Source("GZ", "瓜子线路", guazi),
-new Source("JP", "九州空间", jp));
+new Source("JP", "九州空间", jp),
+new Source("SN", "SiniTV", sini, true));
 }
 
 private static class Session {
@@ -241,11 +247,13 @@ if (id!= null && id.startsWith("DB|")) return display.playerContent(flag, id.sub
 if (id!= null && id.startsWith("CZ|")) return czzyv.playerContent(flag, id.substring(3), vipFlags);
 if (id!= null && id.startsWith("GZ|")) return guazi.playerContent(flag, id.substring(3), vipFlags);
 if (id!= null && id.startsWith("JP|")) return jp.playerContent(flag, id.substring(3), vipFlags);
+if (id!= null && id.startsWith("SN|")) return sini.playerContent(flag, id.substring(3), vipFlags);
 // 无前缀：按线路名分发，兜底独播库自身线路
 if ("独播库".equals(flag)) return display.playerContent(flag, id, vipFlags);
 if ("橙子影视".equals(flag)) return czzyv.playerContent(flag, id, vipFlags);
 if ("瓜子线路".equals(flag)) return guazi.playerContent(flag, id, vipFlags);
 if ("九州空间".equals(flag)) return jp.playerContent(flag, id, vipFlags);
+if ("SiniTV".equals(flag)) return sini.playerContent(flag, id, vipFlags);
 return display.playerContent(flag, id, vipFlags);
 }
 
@@ -268,6 +276,7 @@ if (list == null || list.length() == 0) {
 SpiderDebug.log("[独播优选] src=" + src.label + " search empty title=" + title);
 return null;
 }
+if (src.trustSearch) return matchTrustSearch(src, title, year, list);
 List<JSONObject> candidates = new ArrayList<>();
 for (int i = 0; i < list.length(); i++) {
 JSONObject item = list.optJSONObject(i);
@@ -313,6 +322,36 @@ SpiderDebug.log("[独播优选] src=" + src.label + " match failed title=" + tit
 + e.getClass().getSimpleName() + ": " + e.getMessage());
 return null;
 }
+}
+
+/** 信任搜索源（Sini）：站内标题为英文/印尼语，片名打分会误杀，故跳过片名比对，
+ * 按搜索相关性顺序取前 5 候选详情复核：展示与详情年份都有且不一致才拒绝该候选；
+ * 任一年份缺失无法复核时信任搜索结果接受（日志标注 unverified）。 */
+private List<String[]> matchTrustSearch(Source src, String title, String year, JSONArray list) {
+for (int i = 0; i < Math.min(5, list.length()); i++) {
+JSONObject cand = list.optJSONObject(i);
+if (cand == null) continue;
+String candId = cand.optString("vod_id");
+if (candId.isEmpty()) continue;
+JSONObject detail = firstVod(src.spider.detailContent(Arrays.asList(candId)));
+if (detail == null) continue;
+List<String[]> lines = linesOf(src, detail);
+if (lines.isEmpty()) continue;
+String detailYear = yearOf(detail.optString("vod_year"));
+if (!year.isEmpty() && !detailYear.isEmpty() && !year.equals(detailYear)) {
+SpiderDebug.log("[独播优选] src=" + src.label + " trust-search reject candidate="
++ cand.optString("vod_name") + " detailYear=" + detailYear + " displayYear=" + year);
+continue;
+}
+SpiderDebug.log("[独播优选] src=" + src.label + " trust-search matched=" + cand.optString("vod_name")
++ " detailYear=" + detailYear + " displayYear=" + year
++ (year.isEmpty() || detailYear.isEmpty() ? " year-unverified" : " year-ok")
++ " lines=" + lines.size() + " title=" + title);
+return lines;
+}
+SpiderDebug.log("[独播优选] src=" + src.label + " trust-search no match title=" + title
++ " candidates=" + list.length());
+return null;
 }
 
 private static int score(String title, String year, String candName, String candYear) {
