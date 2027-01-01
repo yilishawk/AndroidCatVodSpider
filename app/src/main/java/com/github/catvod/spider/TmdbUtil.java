@@ -1,6 +1,7 @@
 package com.github.catvod.utils;
 
 import android.text.TextUtils;
+import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -13,6 +14,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class TmdbUtil {
+    // TMDB API 主域名偶发超时, 官方备用域名 api.tmdb.org 同路径重试一次
+    private static final String API_PRIMARY = "https://api.themoviedb.org";
+    private static final String API_FALLBACK = "https://api.tmdb.org";
     private static final String TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIyOGMxMDJhODk3NjMwYzU3ZDNkZTAzMzAyZWVmZjQ4ZSIsIm5iZiI6MTc1OTIxOTI2MC40MjUsInN1YiI6IjY4ZGI4ZTNjNjFkNjhhY2NhNWUxYzNjZCIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.n0-1IqRnmjYTv7PytAU2mNOSQxE2WF2E5SS_5MdzuOI";
     
     // 线程安全的内存缓存
@@ -52,15 +56,9 @@ public class TmdbUtil {
         if (cache.containsKey(cleanTitle)) return cache.get(cleanTitle);
 
         try {
-            String url = "https://api.themoviedb.org/3/search/multi?query=" 
-                       + URLEncoder.encode(cleanTitle, "UTF-8") 
-                       + "&language=zh-CN&include_adult=false";
-
-            Map<String, String> headers = new HashMap<>();
-            headers.put("Authorization", "Bearer " + TOKEN);
-            headers.put("accept", "application/json");
-
-            String json = OkHttp.string(url, headers);
+            String json = request("/3/search/multi?query="
+                    + URLEncoder.encode(cleanTitle, "UTF-8")
+                    + "&language=zh-CN&include_adult=false");
             if (TextUtils.isEmpty(json)) return new String[]{title, ""};
 
             JSONObject response = new JSONObject(json);
@@ -137,10 +135,9 @@ public class TmdbUtil {
     /** search/multi 的首条结果, 无结果/请求失败返回 null */
     private static JSONObject searchFirst(String query, String lang) {
         try {
-            String url = "https://api.themoviedb.org/3/search/multi?query="
+            String json = request("/3/search/multi?query="
                     + URLEncoder.encode(query, "UTF-8")
-                    + "&language=" + lang + "&include_adult=false";
-            String json = OkHttp.string(url, authHeader());
+                    + "&language=" + lang + "&include_adult=false");
             if (TextUtils.isEmpty(json)) return null;
             JSONArray results = new JSONObject(json).optJSONArray("results");
             if (results == null || results.length() == 0) return null;
@@ -153,11 +150,41 @@ public class TmdbUtil {
     /** 取 TMDB 详情, 失败返回 null */
     private static JSONObject tmdb(String path) {
         try {
-            String json = OkHttp.string("https://api.themoviedb.org" + path, authHeader());
+            String json = request(path);
             return TextUtils.isEmpty(json) ? null : new JSONObject(json);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * TMDB 请求统一入口: 先主域名, 失败(空响应/错误 JSON/异常)换官方备用域名同路径重试一次.
+     * 主域名成功不重试; 两边都失败返回空串, 由调用方按原有失败行为处理, 不抛异常.
+     */
+    private static String request(String path) {
+        String tag = path.split("\\?")[0];
+        try {
+            String json = OkHttp.string(API_PRIMARY + path, authHeader());
+            if (isUsable(json)) return json;
+            SpiderDebug.log("[TmdbUtil] primary failed path=" + tag + " len=" + (json == null ? -1 : json.length()) + ", retry fallback");
+        } catch (Exception e) {
+            SpiderDebug.log("[TmdbUtil] primary error path=" + tag + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage() + ", retry fallback");
+        }
+        try {
+            String json = OkHttp.string(API_FALLBACK + path, authHeader());
+            SpiderDebug.log("[TmdbUtil] fallback " + (isUsable(json) ? "ok" : "failed") + " path=" + tag);
+            return json == null ? "" : json;
+        } catch (Exception e) {
+            SpiderDebug.log("[TmdbUtil] fallback error path=" + tag + " err=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return "";
+        }
+    }
+
+    /** 可用响应: 非空 JSON 且不是 TMDB 错误体 {"success":false,...} */
+    private static boolean isUsable(String json) {
+        if (TextUtils.isEmpty(json)) return false;
+        String t = json.trim();
+        return t.startsWith("{") && !t.contains("\"success\":false") && !t.contains("\"success\": false");
     }
 
     private static Map<String, String> authHeader() {
