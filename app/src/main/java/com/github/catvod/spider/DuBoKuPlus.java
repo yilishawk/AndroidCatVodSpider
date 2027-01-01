@@ -4,6 +4,7 @@ import android.content.Context;
 
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.crawler.SpiderDebug;
+import com.github.catvod.utils.TmdbUtil;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -272,11 +273,12 @@ return null;
 try {
 String search = src.spider.searchContent(title, false);
 JSONArray list = listOf(search);
+if (src.trustSearch) return matchTrustSearch(src, title, year,
+list == null ? new JSONArray() : list);
 if (list == null || list.length() == 0) {
 SpiderDebug.log("[独播优选] src=" + src.label + " search empty title=" + title);
 return null;
 }
-if (src.trustSearch) return matchTrustSearch(src, title, year, list);
 List<JSONObject> candidates = new ArrayList<>();
 for (int i = 0; i < list.length(); i++) {
 JSONObject item = list.optJSONObject(i);
@@ -328,6 +330,21 @@ return null;
  * 按搜索相关性顺序取前 5 候选详情复核：展示与详情年份都有且不一致才拒绝该候选；
  * 任一年份缺失无法复核时信任搜索结果接受（日志标注 unverified）。 */
 private List<String[]> matchTrustSearch(Source src, String title, String year, JSONArray list) {
+List<String[]> lines = trustCandidates(src, title, year, list);
+if (lines != null) return lines;
+// 中文名在 Sini 索引里没命中（或年份全不符）时兜底：TMDB 换英文名再搜一次，
+// Sini 标题本就是英文（如两京十五日 -> River of No Return），年份复核不变。
+// TMDB 不通时 getEnTitle 返回原名，与 title 相同则不再重复搜索。
+String en = TmdbUtil.getEnTitle(title);
+if (en != null && !en.trim().isEmpty() && !en.trim().equals(title)) {
+SpiderDebug.log("[独播优选] src=" + src.label + " trust-search fallback en title=" + en);
+JSONArray enList = listOf(src.spider.searchContent(en.trim(), false));
+if (enList != null && enList.length() > 0) return trustCandidates(src, title, year, enList);
+}
+return null;
+}
+
+private List<String[]> trustCandidates(Source src, String title, String year, JSONArray list) {
 for (int i = 0; i < Math.min(5, list.length()); i++) {
 JSONObject cand = list.optJSONObject(i);
 if (cand == null) continue;
